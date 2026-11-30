@@ -74,9 +74,7 @@ attest 此前能判「这次测试红不红」，但判不了「**每次都红�
 `readiness.py`(206KB) / `req_plan.py`(167KB) / `decision_points.py`(65KB) 三个大文件
 解析不到底 —— 这三个文件过大是真的，扫描器看不全也是真的）。
 
-## [0.1.32] - 2026-11-30
-
-**`docs/` 与 `.claude-plugin/` 退库之后，CONTRIBUTING.md 与 PRODUCT.md 里剩下的死链清掉。**
+### 仓库文档的死链清掉（`docs/` 与 `.claude-plugin/` 退库之后）
 
 - **`CONTRIBUTING.md`**：仓库布局那节不再列 `docs/`（该目录已不入库）；「What is being
   built next」不再指向 `docs/roadmap.md`；贡献表里那条不再带「Phase 2 of the roadmap」
@@ -84,7 +82,7 @@ attest 此前能判「这次测试红不红」，但判不了「**每次都红�
   历史里）。
 - **`PRODUCT.md`**：分发渠道里删掉 `.claude-plugin/marketplace.json`（该清单已不入库）；
   「Evidence on Hand」里的自测报告与判据对照表都改成不带链接的描述；判据数跟着
-  `references/criteria.md` 走 —— 14 → 18。
+  `references/criteria.md` 走 —— 14 → 20。
 - 四处死链：`docs/roadmap.md`、`docs/self-test-report.md`、`docs/criteria.md`、
   `.claude-plugin/marketplace.json`。
 

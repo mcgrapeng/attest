@@ -3,6 +3,16 @@ __pycache__/
 .deepeval/
 .DS_Store
 
+# fixture 的 flaky 标记文件（跑一次就生成）
+fixtures/flaky-suite/src/.flaky-marker
+
+# pytest-cov 的覆盖率数据文件（跑 fixture 时生成）
+.coverage
+.coverage.*
+
+# SkillEvaluator 的报告产物（本地评估用，不入库）
+reports/
+
 # OMX 运行态（机器本地）
 .omx/state/
 .omx/hud/

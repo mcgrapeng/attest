@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -60,6 +61,137 @@ def faq_answer(text: str, needle: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+# ------------------------------------------------------------ 写盘面：代码推导
+# 「attest 不往你的仓库写东西」是这份契约里最要紧的一句话 —— 读的人只在这里
+# 找边界。写错的代价是别人按错的假设去操作自己的仓库。
+#
+# 所以写盘命令**从代码推导**（AST），不是手抄名单：改了代码，名单跟着变，
+# 文档没跟上就红。手抄名单那种闸门加命令时不改就会漏 —— 那是橡皮章。
+
+#: 方法名不通用 ⇒ 按属性名认即可（`str` 没有这些方法）。
+_WRITE_METHODS = {
+    "write_text", "write_bytes", "writelines", "unlink", "rmtree",
+    "copytree", "copy2", "makedirs", "mkdir", "touch", "truncate",
+    "symlink_to", "rmdir", "removedirs",
+}
+
+#: 这几个名字太通用（`str.replace` / `list.remove` / `dict.copy` 都有）——
+#: 只认模块函数形式，别的方法调用不算写盘。
+_WRITE_FUNCS = {
+    "os.remove", "os.replace", "os.rename", "os.unlink", "os.rmdir",
+    "os.truncate", "os.mkdir", "os.makedirs", "os.link", "os.symlink",
+    "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2",
+    "shutil.copytree", "shutil.copymode", "shutil.copystat",
+}
+
+
+def _write_hits(node) -> list[str]:
+    """节点树里所有写盘调用（`["write_text()@123", …]`；空列表 = 不写盘）。"""
+    hits: list[str] = []
+    for n in ast.walk(node):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        if isinstance(f, ast.Attribute):
+            if f.attr in _WRITE_METHODS:
+                hits.append(f"{f.attr}()@{n.lineno}")
+            elif f.attr in ("remove", "replace", "rename", "move", "copy", "write"):
+                dotted = ast.unparse(f)
+                if dotted in _WRITE_FUNCS:
+                    hits.append(f"{dotted}()@{n.lineno}")
+        elif isinstance(f, ast.Name) and f.id == "open":
+            mode = ""
+            args = list(n.args)[:2] + [k.value for k in n.keywords if k.arg == "mode"]
+            for a in args:
+                if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                    mode = a.value
+            if set(mode) & set("wax+"):
+                hits.append(f"open({mode!r})@{n.lineno}")
+    return hits
+
+
+def _cli_commands(src: str) -> dict[str, str]:
+    """{子命令名: 处理函数名} —— 从 argparse 的注册处读出来的。"""
+    tree = ast.parse(src)
+    parser_cli: dict[str, str] = {}
+    parser_fn: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call):
+            fn = n.value.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "add_parser":
+                arg = n.value.args[0] if n.value.args else None
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    for t in n.targets:
+                        if isinstance(t, ast.Name):
+                            parser_cli[t.id] = arg.value
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                and n.func.attr == "set_defaults" and isinstance(n.func.value, ast.Name):
+            for kw in n.keywords:
+                if kw.arg == "func" and isinstance(kw.value, ast.Name):
+                    parser_fn[n.func.value.id] = kw.value.id
+    return {cli: parser_fn[var] for var, cli in parser_cli.items() if var in parser_fn}
+
+
+def _writing_commands(src: str) -> tuple[dict[str, list[str]], set[str]]:
+    """(会写盘的子命令 {名字: 写盘调用}, 全部子命令名)。"""
+    tree = ast.parse(src)
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    def calls_of(name: str) -> set[str]:
+        fn = funcs.get(name)
+        if fn is None:
+            return set()
+        return {n.func.id for n in ast.walk(fn)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id in funcs}
+
+    def reaches(name: str, seen: frozenset[str]) -> list[str]:
+        if name in seen:
+            return []
+        fn = funcs.get(name)
+        if fn is None:
+            return []
+        hits = _write_hits(fn)
+        for c in calls_of(name):
+            hits += reaches(c, seen | {name})
+        return hits
+
+    cmds = _cli_commands(src)
+    writers: dict[str, list[str]] = {}
+    for cli, handler in cmds.items():
+        hits = reaches(handler, frozenset())
+        if hits:
+            writers[cli] = sorted(set(hits))
+    return writers, set(cmds)
+
+
+def _named_commands(text: str, known: set[str]) -> set[str]:
+    """这段话里点名的子命令。
+
+    整词匹配：`--self-check` 不算 `check`，`check:coverage` 也不算 ——
+    那两个是别的东西，不是子命令。
+    """
+    out = set()
+    for name in known:
+        if re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w:-])", text):
+            out.add(name)
+    return out
+
+
+def _bullet(text: str, marker: str) -> str:
+    """包含 marker 的那一条列表项（到下一条列表项为止）。"""
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if marker in ln and re.match(r"^\s*[-*]\s", ln):
+            out = [ln]
+            for nxt in lines[i + 1:]:
+                if re.match(r"^\s*[-*]\s", nxt):
+                    break
+                out.append(nxt)
+            return " ".join(" ".join(out).split())
+    return ""
+
+
 def main() -> int:
     en_path = ROOT / "README.md"
     zh_path = ROOT / "README.zh-CN.md"
@@ -91,7 +223,7 @@ def main() -> int:
         code_n = len(json.loads(out.stdout)["checks"])
     except Exception:
         pass
-    expect(code_n == 18, f"代码里 18 条判据（实际 {code_n}）")
+    expect(code_n == 20, f"代码里 20 条判据（实际 {code_n}）")
     # README 自己写的判据数也要跟着变（FAQ 里的答案最容易在这上面说谎）
     for label, text, pat in (("英文", en, r"(\d+)\s+criteria"),
                              ("中文", zh, r"(\d+)\s*条判据")):
@@ -106,7 +238,7 @@ def main() -> int:
     titles = [c["title"] for c in json.loads(out.stdout)["checks"]]
     mapping = (SKILL_DIR / "references" / "criteria.md").read_text(encoding="utf-8")
     pairs = re.findall(r"^\| ([^|]+?) \| ([^|]+?) \|$", mapping, re.M)
-    # 对照表里有两张表：四档证据（4 行）与 18 条判据。判据那张的左边是中文名。
+    # 对照表里有两张表：四档证据（4 行）与 20 条判据。判据那张的左边是中文名。
     doc_zh = [zh.strip() for zh, en in pairs if zh.strip() in titles]
     doc_en = {zh.strip(): en.strip() for zh, en in pairs}
     expect(sorted(doc_zh) == sorted(titles),
@@ -155,8 +287,10 @@ def main() -> int:
            f"README 写 {fixtures} / {fixtures} fixture")
     evals = json.loads((ROOT / "evals" / "evals.json").read_text(encoding="utf-8"))
     n_evals = len(evals if isinstance(evals, list) else evals.get("evals", []))
-    expect(all(("6 / 6" in t or "6/6" in t) for t in (en, zh)),
-           f"README 写 6 / 6 eval（实际 {n_evals}）")
+    # 数字跟着实况走（写死「6 / 6」的话，eval 从 6 条变成 7 条这条就永远红了）
+    expect(all((f"{n_evals} / {n_evals}" in t or f"{n_evals}/{n_evals}" in t)
+               for t in (en, zh)),
+           f"README 写 {n_evals} / {n_evals} eval（实际 {n_evals}）")
 
     print("\n输出样例是逐字真实输出（中文页）")
     run_out = subprocess.run(
@@ -289,6 +423,31 @@ def main() -> int:
         expect(bool(ans), f"{label} FAQ 回答了「会不会往我的仓库里写」")
         for w in words:
             expect(w in ans, f"{label} FAQ 写清了写入的边界：{w}")
+
+    print("\n写盘面声明与代码一致（从代码推导，不是手抄名单）")
+    req_src = (SKILL_DIR / "scripts" / "req_plan.py").read_text(encoding="utf-8")
+    writers, all_cmds = _writing_commands(req_src)
+    expect(set(writers) == {"new", "upgrade", "assign", "scaffold",
+                            "baseline", "reconcile"},
+           f"会写盘的命令是那六个（实际 {sorted(writers)}）")
+    # 文档里那句「会不会动你的仓库」必须把写盘命令**全点名** ——
+    # 漏说（读者以为不写）与多说（读者以为会写）都是错的。
+    for label, para in (
+            ("SKILL.md", _bullet((SKILL_DIR / "SKILL.md").read_text(encoding="utf-8"),
+                                 "不改你的仓库")),
+            ("commands.md", _bullet((SKILL_DIR / "references" / "commands.md")
+                                    .read_text(encoding="utf-8"), "只读为主")),
+            ("英文 README", " ".join(faq_answer(en, "write to my repository").split())),
+            ("中文 README", " ".join(faq_answer(zh, "往我的仓库里写").split()))):
+        expect(bool(para), f"{label} 有「会不会写你的仓库」那句话")
+        named = _named_commands(para, all_cmds)
+        expect(named == set(writers),
+               f"{label} 点名的写盘命令与代码一致（说的 {sorted(named)}，"
+               f"代码 {sorted(writers)}）")
+    # readiness.py 的「不改你的仓库」是**静态**成立的，不是「跑一次没发现」
+    ready_hits = _write_hits(ast.parse(
+        (SKILL_DIR / "scripts" / "readiness.py").read_text(encoding="utf-8")))
+    expect(not ready_hits, f"readiness.py 源码里没有写盘调用（实际 {ready_hits}）")
 
     print("\nREADME 用到的资源文件都存在")
     for asset in ("skills/attest/assets/hero.png",

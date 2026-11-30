@@ -4,7 +4,7 @@
     <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="44">
   </picture>
   <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
-  <p><sub>18 criteria · four kinds of evidence · one command</sub></p>
+  <p><sub>20 criteria · four kinds of evidence · one command</sub></p>
 </div>
 
 <div align="center">
@@ -43,7 +43,7 @@ rather than with a verdict.
 | **Do those tests really exist?** | Every pin in the plan must point at a file in your repository and at a test case that exists in it. `check` verifies each one; a missing file, or a case name that is not there, is red. | `req_plan.py check`; the *requirement is covered* criterion |
 | **Is the suite complete enough?** | Two directions: every high-risk decision point needs an owning invariant or a written exemption, and every invariant needs a decision point that claims it. On top of that it drives your repository's own coverage gate. | the *decision points are covered*, *every invariant reaches a decision point* and *core logic is covered* criteria |
 | **Can those tests actually catch a defect?** | It breaks your source on purpose and runs the pinned test: red means the suite catches that class of defect, still green means it does not. A pin also has to prove it kills the defect **at its own location**. | `--mutation-check` and `--discriminating`; the *the tests can find defects*, *the pin has discriminating power* and *assertion oracles are independent* criteria |
-| **Can you run them and cover the requirement?** | It runs your repository's own test lanes and prints, for each of the 18 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
+| **Can you run them and cover the requirement?** | It runs your repository's own test lanes and prints, for each of the 20 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
 
 Two halves of the first question, and only one of them is attest's. The **code**
 side is derived: attest reads your source and finds the decision points in it. The
@@ -218,7 +218,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.31
+      - uses: mcgrapeng/attest@v0.1.33
         with:
           module: src/auth
 ```
@@ -281,15 +281,15 @@ the same run in English:
 | **Static signal** | Criteria read out of the source; they can never carry a pass on their own |
 | **Not measured** | Criteria it could not measure, each with the missing precondition named |
 | **Not judged** | The eight things this tool refuses to judge, by design |
-| Verdict | `0 blocking · 1 awaiting human review · 11 with no signal · 1 measured pass (plus 6 static signals)` |
+| Verdict | `0 blocking · 1 awaiting human review · 13 with no signal · 1 measured pass (plus 6 static signals)` |
 
-Look at the verdict line: **11 items with no signal**, not "11 passed". A criterion
+Look at the verdict line: **13 items with no signal**, not "13 passed". A criterion
 that was not measured is reported as *not measured*. The rule behind that line is
 not this run's verdict: **A blocking item, or a key criterion that could not
 be measured at all** is what makes attest exit `1`. This run had neither, so it
 ended with exit code `0`. The counters in that line overlap: the item awaiting
 human review is also one of the static signals, so they do not add up to the
-number of criteria. Without that overlap it is 1 measured pass + 11 with no
+number of criteria. Without that overlap it is 1 measured pass + 13 with no
 signal + 6 static signals.
 
 `--json` gives the same thing machine-readably (checks + verdict counters).
@@ -307,8 +307,8 @@ owns and no exemption explains**.
 
 ## What it measures
 
-The tool prints all 18 criteria in Chinese; the names below are the English
-names for the same 18, one-to-one (the mapping is in
+The tool prints all 20 criteria in Chinese; the names below are the English
+names for the same 20, one-to-one (the mapping is in
 [references/criteria.md](skills/attest/references/criteria.md)). **Measured**
 means attest ran something; **static signal** means it read the source, and a
 static signal can never carry a pass on its own.
@@ -327,6 +327,8 @@ party and derived by the other, so a gap on either side is named in the report.
 | Criterion | How attest measures it |
 | --- | --- |
 | tests green | **Measured.** Runs the module's tests with the repo's own command; only assertion failures count — a setup error means the environment was not ready, not that the code is wrong |
+| the test result is reproducible | **Measured.** Runs the same lane more than once and compares the verdicts: a suite that passes once and fails once is flaky, and the unstable cases are named (`--repeat 2`) |
+| the failure says what was expected | **Measured.** Checks the failures that really happened: a failure that does not carry the expected value and the actual value is reported, because otherwise finding the defect means reading the source |
 | core logic is covered | **Measured.** Drives the repo's own coverage gate; `--min-line-coverage` is only for repositories that have no gate |
 | the tests can find defects | **Measured.** Breaks the source on purpose: red means the suite caught it, still green means this suite cannot find this class of defect (`--mutation-check`) |
 | schema is basically compliant | **Measured.** Queries the PostgreSQL catalog: primary key, unique constraint, tenant column, RLS+FORCE, timestamps with a timezone. Single-tenant modules, global config tables and append-only tables are exempt from the tenant column and the unique constraint |
@@ -373,11 +375,11 @@ than buried in a document:
 
 ## Status
 
-**Actively developed. Released as `v0.1.31`.** The criteria and the skill
+**Actively developed. Released as `v0.1.33`.** The criteria and the skill
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
-Every number in this repository comes from a command you can re-run: **39 / 39** regression suites, **10 / 10** golden fixtures, **6 / 6** behaviour evals, **0** security findings outside a rule-level allowlist.
+Every number in this repository comes from a command you can re-run: **41 / 41** regression suites, **11 / 11** golden fixtures, **7 / 7** behaviour evals, **0** security findings outside a rule-level allowlist.
 
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:
@@ -415,10 +417,11 @@ module, and attest says so in its own words.
 
 **Does attest write to my repository?**
 It reads your repository and runs your scripts. The plan commands write **the plan
-file** — `new` creates it, `upgrade` and `assign --apply` rewrite it — and
+file** — `new` creates it, `upgrade` and `assign --apply` rewrite it —
 `req_plan.py scaffold` writes test files under `--out-dir` (which defaults to the
-repository root). `--self-check` and `--mutation-check` copy your code into a
-temporary directory first, so they leave your working tree alone.
+repository root), and `baseline` and `reconcile` write comparison scripts to `--out`
+(which defaults to `scripts/`). `--self-check` and `--mutation-check` copy your code
+into a temporary directory first, so they leave your working tree alone.
 
 **Does it replace my coverage dashboard?**
 No, it reads it. attest drives your repository's own coverage gate and reports

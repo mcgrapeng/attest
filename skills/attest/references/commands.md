@@ -38,9 +38,12 @@
   unset 掉、改用 `--database-url` 传（它不读环境变量，所以不会进子进程环境）；
   或者设 `PGHOST` / `PGUSER` / `PGDATABASE`，口令让 `psql` 从 `.pgpass` 读 ——
   只上 `.pgpass` 不够，schema 判定只读 `PG*` 变量，没有它们就判「未实测」。
-- **只读为主**：`readiness.py` 不改用户仓库的任何文件。`req_plan.py scaffold` 会写测试
-  文件，但写入范围被限制在 `--out-dir` 与仓库根之内；钉里带 `..` 或绝对路径 ⇒ 拒绝并
-  报红，不写盘。
+- **只读为主**：`readiness.py` 不改用户仓库的任何文件 —— 源码里没有写盘调用，这条是
+  静态可证的，不是「跑一次没发现」。会写盘的是 `req_plan.py` 的六个命令：`new` 建计划
+  文件、`upgrade` 与 `assign --apply` 原地改写它、`scaffold` 在 `--out-dir` 里写测试
+  文件（写入范围被限制在 `--out-dir` 与仓库根之内；钉里带 `..` 或绝对路径 ⇒ 拒绝并
+  报红，不写盘）、`baseline` 与 `reconcile` 在 `--out`（默认 `scripts/`）里写对拍脚本
+  （文件已存在时要 `--force` 才覆盖）。
 - **钉只能指向仓库内的文件**：越界的钉不读也不写（计划里的路径不能用来探测仓库外的
   文件）。
 
@@ -101,7 +104,8 @@ python3 "$SKILL_DIR/scripts/req_plan.py baseline <计划文件> --repo <根> \
 
 # 4. 模块交付就绪度判定（一条命令，实测）
 python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> \
-  [--plan <计划文件>] [--include-itest] [--test-tenant <名字或前缀>] [--json]
+  [--plan <计划文件>] [--include-itest] [--test-tenant <名字或前缀>] \
+  [--repeat 2] [--json]
 
 # 5. 先看会执行哪些仓库脚本（不执行）
 python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> --dry-run
@@ -116,6 +120,7 @@ python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> --dry-run
 | `--dry-run` | 只列将要执行的仓库脚本，不执行 |
 | `--self-check` | 反向验证：往**副本**里注入一个已知缺陷，证明判据会翻红（不改你的仓库） |
 | `--include-itest` | 把真后端（itest）车道并进来（要连 PG + 向量库，慢） |
+| `--repeat <遍数>` | 把测试车道跑几遍以判「测试结果可复现」（默认 1 = 不重复，判「未实测」；`--repeat 2` 起比两次结论，flaky 判红） |
 | `--test-tenant <名/前缀>` | 声明测试租户（可重复）—— 测试租户的漂移是夹具状态，不阻塞 |
 | `--test-dir <目录>` | 额外指定测试目录（默认找仓库级 `test/` `tests/` `spec/` 与模块内 colocated） |
 | `--min-line-coverage` / `--min-branch-coverage` | 显式指定通用阈值（默认不阻塞，仓库自己的闸门优先） |

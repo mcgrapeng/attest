@@ -90,7 +90,28 @@ def rewrite(css: str) -> str:
     css = re.sub(r"(^|[{};,])\s*html\b", r"\1svg", css)
     css = re.sub(r"(^|[{};,])\s*:root\b", r"\1svg", css)
     css = re.sub(r"(^|[{};,])\s*body\b", r"\1svg", css)
-    return css
+    return strip_root_box(css)
+
+
+#: 页面级的盒子属性。Archify 的 `body { min-height: 100vh; padding: 2rem }`
+#: 改写后落到根 svg 上 —— 根 svg 会被自己的盒子撑到视口高度，浏览器在
+#: `<img>` 里按撑大的盒子绘制（而不是按 viewBox 缩放），图就被裁掉右半边。
+#: 主题变量、字体、背景要留，盒子不要。
+_ROOT_BOX = re.compile(
+    r"\b(?:min-height|max-height|height|padding|margin|overflow)\s*:[^;}]*;?")
+
+
+def strip_root_box(css: str) -> str:
+    """摘掉落到根 svg 上的页面级盒子属性。"""
+    out = []
+    for rule in split_rules(css):
+        head = rule.split("{", 1)[0].strip()
+        if head != "svg":
+            out.append(rule)
+            continue
+        body = rule[rule.index("{") + 1:rule.rindex("}")]
+        out.append(rule[:rule.index("{") + 1] + _ROOT_BOX.sub("", body) + "}")
+    return "".join(out)
 
 
 def split_rules(css: str) -> list[str]:

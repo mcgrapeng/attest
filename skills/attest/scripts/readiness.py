@@ -2275,6 +2275,140 @@ def check_test_hygiene(m: Module) -> Check:
                  "确实不写库的文件 ⇒ 声明 attest:no-db-writes 并写清理由")
 
 
+def check_reproducibility(runs: list[dict], *, tests_found: bool = True,
+                          tests_ran: bool = True) -> Check:
+    """测试结果可复现 —— 同一套测试跑两次，结论必须一致。
+
+    资深测试开发专家交付前必查 flaky：跑一次绿不代表每次都绿。
+    attest 原来只跑一次 ⇒ 一次绿一次红的套件被判「测试全绿」，那是假绿。
+
+    判法（只看**两次结论**，不看次数）：
+    - 两次结论一致（都绿，或都红在同一个用例上）⇒ 通过。
+    - 两次结论不一致（一次绿一次红，或红的用例不同）⇒ **不稳定** ⇒ 阻塞项，
+      并点名是哪几个用例在两次之间翻了。
+    - 没跑过（没有测试文件 / 车道没跑起来）⇒ **未实测**（不是通过）。
+    - 只跑了一次 ⇒ **未实测** —— 判不了就说判不了。
+
+    **没跑过 ≠ 跑了没红**：前者说「压根没测」，后者说「测了，全绿」——
+    措辞混了，读者会把「没测」读成「测过了没问题」。
+
+    比较的是**用例集合**，不是失败个数：两次都失败 1 个用例但不是同一个，
+    那是两个不同的不稳定信号，不能当成一致。
+    """
+    if not tests_found:
+        return Check("reproducible", "测试结果可复现", "untested",
+                     "没有找到任何测试文件 —— 判不了结果是否可复现",
+                     ["模块目录与仓库级 test/ tests/ spec/ 下都没有测试文件"],
+                     "先写测试（或用 --test-dir 指到测试目录），再判这条",
+                     evidence_kind="untested")
+    if not tests_ran:
+        return Check("reproducible", "测试结果可复现", "untested",
+                     "这次测试没跑起来 —— 判不了结果是否可复现",
+                     ["测试命令跑不起来 / 只有真后端车道（要 --include-itest）"],
+                     "把项目的 test 命令跑通（能用的 runner + 依赖），再判这条",
+                     evidence_kind="untested")
+    if not runs or len(runs) < 2:
+        return Check("reproducible", "测试结果可复现", "untested",
+                     "只跑了一次测试 —— 判不了结果是否可复现",
+                     ["需要同一套测试车道跑至少两次，比较两次的结论"],
+                     "用 --repeat 2（或更多）跑两遍；这是资深测试开发专家查 flaky 的必做项",
+                     evidence_kind="untested")
+
+    # 车道跑不起来 ⇒ 两次都没结论 ⇒ 判不了，不是「可复现」
+    if any(not r.get("notes") and not r.get("failed")
+           and r.get("setup_errors") for r in runs):
+        ev = [e for r in runs for e in r.get("setup_errors", [])][:10]
+        return Check("reproducible", "测试结果可复现", "untested",
+                     "测试车道没跑起来 —— 判不了结果是否可复现",
+                     ev or ["测试车道这次没跑起来"],
+                     "先把环境/输出准备好（能用的 runner、能认出的输出格式），再判可复现性",
+                     evidence_kind="untested")
+
+    sets = [frozenset(r.get("failed", [])) for r in runs]
+    if len(set(sets)) == 1:
+        return Check("reproducible", "测试结果可复现", "pass",
+                     f"{len(runs)} 次运行结论一致",
+                     [f"第 {i + 1} 次：{'失败用例 ' + str(len(s)) if s else '无失败用例'}"
+                      for i, s in enumerate(sets)],
+                     evidence_kind="executed")
+
+    # 结论不一致 ⇒ 点名翻了的用例
+    only_first = sorted(set(sets[0]) - set(sets[1]))
+    only_second = sorted(set(sets[1]) - set(sets[0]))
+    ev = [f"第 1 次失败、第 2 次不失败：{x}" for x in only_first]
+    ev += [f"第 1 次不失败、第 2 次失败：{x}" for x in only_second]
+    return Check("reproducible", "测试结果可复现", "fail",
+                 f"{len(runs)} 次运行结论不一致 —— 有不稳定用例",
+                 ev[:10],
+                 "先定位不稳定用例（隔离跑它、去掉共享状态与固定等待），"
+                 "再判交付 —— flaky 的套件不能交付",
+                 evidence_kind="executed")
+
+
+def check_failure_diagnostics(failed: list[str], *, tests_found: bool = True,
+                              tests_ran: bool = True) -> Check:
+    """失败信息可定位 —— 失败要带**期望值与实际值**，不能只报「用例失败」。
+
+    资深测试开发专家读失败报告的第一反应是「期望什么、实际什么」——
+    缺了这个，看报告的人得自己去翻源码才知道坏在哪。
+
+    判法（对**这次真的失败**的用例）：
+    - 每条失败都带上了实际值与期望值 ⇒ 通过；
+    - 有失败但看不出差异 ⇒ 提醒（不是阻塞）：报告里那条信息要人自己去查；
+    - 没跑过（没有测试文件 / 车道没跑起来）⇒ 判不了（未实测）；
+    - 跑了但没红 ⇒ 判不了（未实测）—— 没红就没有失败信息可查。
+
+    **没跑过 ≠ 跑了没红**：「没有失败用例」这四个字留给**真的跑了且全绿**那种
+    情况（`check_tests_green` 的通过文案也是它）。压根没跑的时候说这句，
+    会被读成「跑过了，没失败」—— 那正是这个工具要防的假绿。
+
+    认「带了差异」的特征：比较式（`3 == 99`、`Expected: 3`、`expected 3 but got 99`）
+    或错误类型名（`AssertionError`、`TypeError`…）。
+    """
+    if not tests_found:
+        return Check("failure-diagnostics", "失败信息可定位", "untested",
+                     "没有找到任何测试文件 —— 没有失败信息可查",
+                     ["模块目录与仓库级 test/ tests/ spec/ 下都没有测试文件"],
+                     "先写测试（或用 --test-dir 指到测试目录），再判这条",
+                     evidence_kind="untested")
+    if not tests_ran:
+        return Check("failure-diagnostics", "失败信息可定位", "untested",
+                     "这次测试没跑起来 —— 没有失败信息可查",
+                     ["测试命令跑不起来 / 只有真后端车道（要 --include-itest）"],
+                     "把项目的 test 命令跑通（能用的 runner + 依赖），再判这条",
+                     evidence_kind="untested")
+    if not failed:
+        return Check("failure-diagnostics", "失败信息可定位", "untested",
+                     "这次没有失败用例 —— 没有失败信息可查",
+                     ["测试全绿 ⇒ 没有失败输出可核对"],
+                     "等测试红了再看这条；这条只在**真的失败**时才有话说",
+                     evidence_kind="untested")
+
+    # 带差异的特征：比较式 / 期望实际对照 / 错误类型
+    detail_re = re.compile(
+        r"==|!=|>=|<=|=>|Expected|expected|actual|Actual|got\b|"
+        r"AssertionError|TypeError|ValueError|ReferenceError|RangeError|"
+        r"KeyError|TimeoutError|Error:")
+    vague: list[str] = []
+    for f in failed:
+        # 去掉用例名与文件名前缀，只看剩下的报错详情
+        tail = f.split("|", 1)[1] if "|" in f else f
+        if not detail_re.search(tail):
+            vague.append(f)
+
+    if not vague:
+        return Check("failure-diagnostics", "失败信息可定位", "pass",
+                     f"{len(failed)} 个失败用例都带上了期望值与实际值",
+                     [f.split("|", 1)[-1].strip() for f in failed[:10]],
+                     evidence_kind="executed")
+    return Check("failure-diagnostics", "失败信息可定位", "warn",
+                 f"{len(vague)}/{len(failed)} 个失败用例看不出期望值与实际值",
+                 vague[:10],
+                 "失败信息里带上期望值与实际值（断言自带，或自己抛错时写清"
+                 "「期望 X，实际 Y」）—— 否则读报告的人得自己去翻源码",
+                 evidence_kind="executed")
+
+
 def check_tests_green(failed: list[str],
                      setup_errors: list[str] | None = None,
                      tests_found: bool = True,
@@ -4113,14 +4247,33 @@ def run_readiness(args) -> int:
                       reconcilers, baselines,
                       to_stderr=bool(args.json))
     lane_notes: list[str] = []
-    if gate_scripts:
-        cov, failed, setup_errors, lane_notes = run_gates(m, gate_scripts)
-        raw = ""
-    elif m.lang == "py":
-        cov, failed, setup_errors, raw = run_python_coverage(m, root)
-    else:
-        cov, failed, setup_errors, raw = run_coverage(
+
+    def _run_lane() -> tuple[dict, list[str], list[str], str, list[str]]:
+        """跑一次测试车道 ⇒ (覆盖率, 失败用例, setup 报错, 原始输出, 逐闸说明)。"""
+        if gate_scripts:
+            cov_, failed_, setup_, notes_ = run_gates(m, gate_scripts)
+            return cov_, failed_, setup_, "", notes_
+        if m.lang == "py":
+            cov_, failed_, setup_, raw_ = run_python_coverage(m, root)
+            return cov_, failed_, setup_, raw_, []
+        cov_, failed_, setup_, raw_ = run_coverage(
             m, include_itest=args.include_itest)
+        return cov_, failed_, setup_, raw_, []
+
+    cov, failed, setup_errors, raw, lane_notes = _run_lane()
+    # 「测试结果可复现」需要同一车道跑多遍。**只有第一遍的覆盖率算数** ——
+    # 把多遍的覆盖率并起来会把「这行代码有时被覆盖」算成覆盖，那不是覆盖率
+    # 要回答的问题；多遍只贡献「结论是否一致」。
+    # **每一遍都要进比较** —— 漏掉第一遍会让「绿、红、红」被比成「红 vs 红」
+    # 而判成一致，那正是这条判据要抓的假绿。
+    repeat = max(1, int(getattr(args, "repeat", 1) or 1))
+    run_outcomes: list[dict] = []
+    if repeat > 1:
+        run_outcomes.append({"failed": failed, "setup_errors": setup_errors,
+                             "notes": lane_notes})
+        for _ in range(repeat - 1):
+            c_, f_, s_, raw_, n_ = _run_lane()
+            run_outcomes.append({"failed": f_, "setup_errors": s_, "notes": n_})
     # 真后端车道：驱动仓库自己的 itest 脚本（自带环境与防挂参数）
     # 默认**不跑** —— 要连 PG + 向量库，且慢；--include-itest 才跑。
     itest_cov: dict[str, dict] = {}
@@ -4143,6 +4296,10 @@ def run_readiness(args) -> int:
     checks = [
         check_tests_green(failed, setup_errors, tests_found=tests_found,
                           tests_ran=tests_ran),
+        check_reproducibility(run_outcomes, tests_found=tests_found,
+                              tests_ran=tests_ran),
+        check_failure_diagnostics(failed, tests_found=tests_found,
+                                  tests_ran=tests_ran),
         check_test_hygiene(m),
         check_coverage(m, cov, "" if cov else raw, runner_note,
                        lane_notes=lane_notes, itest_cov=itest_cov,
@@ -4394,6 +4551,10 @@ def main(argv: list[str]) -> int:
                          "测试租户的漂移是夹具状态，不阻塞交付")
     ap.add_argument("--include-itest", action="store_true",
                     help="把真后端 itest 车道也算进覆盖率（要连 PG + 向量库，慢）")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="把测试车道跑几遍以判「测试结果可复现」"
+                         "（默认 1 = 不重复，判「未实测」；"
+                         "--repeat 2 起才比两次结论，flaky 会判红）")
     ap.add_argument("--test-dir", action="append", default=[],
                     help="额外的测试目录（相对仓库根；可重复）—— "
                          "仓库级 test/ tests/ spec/ 之外还有别处放测试时用它")

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import argparse
-import html
 import sys
 from pathlib import Path
 
@@ -36,11 +35,6 @@ BAND = "#39c5cf"
 DIM = "#8b949e"
 
 
-def esc(s: str) -> str:
-    """SVG 是 XML：文本里的 & < > 要转义。"""
-    return html.escape(s, quote=False)
-
-
 def render(lines: list[str]) -> str:
     wrapped: list[str] = []
     for ln in lines:
@@ -53,8 +47,9 @@ def render(lines: list[str]) -> str:
     body = []
     for i, ln in enumerate(wrapped):
         y = PAD + title_h + LH * (i + 1) - 4
+        # colorize 自己会转义；这里再转一次，图里就会露出 &lt; 这种字面量
         body.append(f'<text x="{PAD}" y="{y:.0f}" class="att-line" '
-                    f'style="--d:{i}">{colorize(esc(ln))}</text>')
+                    f'style="--d:{i}">{colorize(ln)}</text>')
 
     verdict_i = next((i for i, ln in enumerate(wrapped)
                       if ln.startswith("结论")), None)
@@ -80,15 +75,9 @@ def render(lines: list[str]) -> str:
       0%, 100% {{ opacity: .35; }}
       50%      {{ opacity: .85; }}
     }}
-    @keyframes att-reveal {{
-      from {{ opacity: 0; }}
-      to   {{ opacity: 1; }}
-    }}
     @media (prefers-reduced-motion: no-preference) {{
-      .att-line {{
-        animation: att-reveal .5s ease-out both;
-        animation-delay: calc(var(--d) * 45ms + .4s);
-      }}
+      /* 不做逐行显现：那一层动画让前两秒是一张空卡（静态渲染器里更是一张
+         空卡），而报告的价值恰恰在于它一开始就在那儿。动的只有光。 */
       .att-scan {{
         animation: att-scan 9s cubic-bezier(.4,0,.2,1) infinite;
         animation-delay: 2.6s;

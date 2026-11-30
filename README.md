@@ -4,6 +4,7 @@
     <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="44">
   </picture>
   <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
+  <p><strong>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</strong></p>
   <p><sub>20 criteria · four kinds of evidence · one command</sub></p>
 </div>
 
@@ -18,14 +19,22 @@
 
 </div>
 
+**Install it into your agent:**
+
 ```bash
 npx skills add mcgrapeng/attest
 ```
 
+**Then run it against any repository — one command, four kinds of evidence:**
+
+```bash
+python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
+```
+
 <div align="center">
-  <img alt="attest's two lines: line A writes the requirement test plan (req_plan.py new → fill the invariants and the decision-point ownership → scaffold + check), line B verifies the delivery (readiness.py runs the target repository's own test lane, coverage gate and reconciliation script, then reports four kinds of evidence)"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.en.svg"
-       width="820">
+  <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 13 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
+       width="574">
 </div>
 
 ## Your five questions
@@ -39,11 +48,11 @@ rather than with a verdict.
 
 | Your question | What attest does | Where you see it |
 | --- | --- | --- |
-| **Which tests should this requirement have?** | It reverse-derives the **decision points** in the module — branches, error paths, resource limits, state changes — and reconciles them, in both directions, with the **invariants** the plan lists. The four high-risk kinds (error path, resource, drop, state) each need an owning invariant or a written exemption; the rest are counted. | `req_plan.py upgrade` / `assign`; the *plan matches the machine-derived decision points*, *the decision points are covered* and *every invariant reaches a decision point* criteria |
-| **Do those tests really exist?** | Every pin in the plan must point at a file in your repository and at a test case that exists in it. `check` verifies each one; a missing file, or a case name that is not there, is red. | `req_plan.py check`; the *requirement is covered* criterion |
-| **Is the suite complete enough?** | Two directions: every high-risk decision point needs an owning invariant or a written exemption, and every invariant needs a decision point that claims it. On top of that it drives your repository's own coverage gate. | the *decision points are covered*, *every invariant reaches a decision point* and *core logic is covered* criteria |
-| **Can those tests actually catch a defect?** | It breaks your source on purpose and runs the pinned test: red means the suite catches that class of defect, still green means it does not. A pin also has to prove it kills the defect **at its own location**. | `--mutation-check` and `--discriminating`; the *the tests can find defects*, *the pin has discriminating power* and *assertion oracles are independent* criteria |
-| **Can you run them and cover the requirement?** | It runs your repository's own test lanes and prints, for each of the 20 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
+| **Which tests should this requirement have?** | Reverse-derives the **decision points** in your code — branches, error paths, resource limits, state changes — and reconciles them, in both directions, with the **invariants** your plan lists. Each of the four high-risk kinds needs an owning invariant or a written exemption; the rest are counted. | `req_plan.py upgrade` / `assign`; the *plan matches the machine-derived decision points*, *the decision points are covered* and *every invariant reaches a decision point* criteria |
+| **Do those tests really exist?** | Every pin in the plan must point at a file in your repository and at a test case that exists in it. A missing file, or a case name that is not there, is red. | `req_plan.py check`; the *requirement is covered* criterion |
+| **Is the suite complete enough?** | Both directions: every high-risk decision point needs an owning invariant or a written exemption, and every invariant needs a decision point that claims it. On top of that it drives your repository's own coverage gate. | the *decision points are covered*, *every invariant reaches a decision point* and *core logic is covered* criteria |
+| **Can those tests actually catch a defect?** | Breaks your source on purpose and runs the pinned test: red means the suite catches that class of defect, green means it does not. A pin also has to kill the defect **at its own location**. | `--mutation-check` and `--discriminating`; the *the tests can find defects*, *the pin has discriminating power* and *assertion oracles are independent* criteria |
+| **Can you run them and cover the requirement?** | Runs your repository's own test lanes and prints, for each of the 20 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
 
 Two halves of the first question, and only one of them is attest's. The **code**
 side is derived: attest reads your source and finds the decision points in it. The
@@ -122,6 +131,12 @@ the tools you already have:
 | A checklist in a PR comment | attest's report is reproducible: one command, same input, same output |
 
 ## The two commands
+
+<div align="center">
+  <img alt="attest's two lines: line A writes the requirement test plan (req_plan.py new → fill the invariants and the decision-point ownership → scaffold + check), line B verifies the delivery (readiness.py runs the target repository's own test lane, coverage gate and reconciliation script, then reports four kinds of evidence)"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.en.svg"
+       width="820">
+</div>
 
 **Line A writes the plan** — `skills/attest/scripts/req_plan.py`:
 
@@ -268,9 +283,10 @@ to a warning or to *not measured*.
 
 ## The report
 
-A real run against attest's own fixture (`fixtures/ts-colocated`). attest prints
-in Chinese: the criterion names, the four evidence sections and the verdict line
-are what you read in your terminal. The English↔Chinese name mapping is in
+The image at the top of this page is a real run against attest's own fixture
+(`fixtures/ts-colocated`). attest prints in Chinese: the criterion names, the
+four evidence sections and the verdict line are what you read in your terminal.
+The English↔Chinese name mapping is in
 [references/criteria.md](skills/attest/references/criteria.md). This page states
 the same run in English:
 

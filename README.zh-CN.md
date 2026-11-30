@@ -4,6 +4,7 @@
     <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="44">
   </picture>
   <p><strong>把「这个模块能不能交付？」从一个覆盖率百分比，变成一份可机读、可核对、可审计的证据清单。</strong></p>
+  <p><strong>它从不输出裁决，只输出证据 —— 并点名那八项它拒绝判定的事。</strong></p>
   <p><sub>20 条判据 · 四档证据 · 一条命令</sub></p>
 </div>
 
@@ -18,14 +19,22 @@
 
 </div>
 
+**装进你的 agent：**
+
 ```bash
 npx skills add mcgrapeng/attest
 ```
 
+**然后对着任意仓库跑一条命令 —— 四档证据：**
+
+```bash
+python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
+```
+
 <div align="center">
-  <img alt="attest 的两条线：线A 生成计划（req_plan.py new → 填不变式与判定点归属 → scaffold + check），线B 验收交付（readiness.py 跑目标仓库自己的测试车道、覆盖率闸与对账脚本，然后报出四档证据）"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.svg"
-       width="820">
+  <img alt="attest 的真实输出：对 attest 自己 fixture 跑的一次就绪度检查。报告分四段 —— 已实测、静态信号、未实测、本工具不判定 —— 最后一行结论把 13 项说成「无信号」，而不是「通过」。工具打印的是中文，references/criteria.md 给出中英对照。"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
+       width="574">
 </div>
 
 ## 你的五个问题
@@ -37,7 +46,7 @@ npx skills add mcgrapeng/attest
 
 | 你的问题 | attest 怎么答 | 在哪看 |
 | --- | --- | --- |
-| **这个需求该有哪些测试？** | 从模块源码反推**判定点**（分支、错误路径、资源上限、状态切换），再与计划里的**不变式**双向对账。四类高危（错误路径、资源、丢弃、状态）每一条都要有不变式认领或写明豁免理由，其余的只计数。 | `req_plan.py upgrade` / `assign`；「计划与机器推导对齐」「应有判定点覆盖到位」「不变式有判定点」三条判据 |
+| **这个需求该有哪些测试？** | 从源码反推**判定点**（分支、错误路径、资源上限、状态切换），再与计划里的**不变式**双向对账。四类高危（错误路径、资源、丢弃、状态）每一条都要有不变式认领或写明豁免理由，其余的只计数。 | `req_plan.py upgrade` / `assign`；「计划与机器推导对齐」「应有判定点覆盖到位」「不变式有判定点」三条判据 |
 | **这些测试是不是真的存在？** | 计划里每一个钉都要指向仓库里真实存在的文件、真实存在的用例。`check` 逐个核对；文件不在、用例名对不上，都报红。 | `req_plan.py check`；「需求覆盖到位」判据 |
 | **套件是否足够全面？** | 两个方向：每个高危判定点都要有不变式认领或写明豁免理由；每条不变式都要有判定点认领它。外加驱动仓库自己的覆盖率闸门。 | 「应有判定点覆盖到位」「不变式有判定点」「核心逻辑测试到位」三条判据 |
 | **这些测试是不是真能发现缺陷？** | 把源码改坏再跑钉住的那个用例：红了说明这套测试抓得住这一类缺陷，还是绿的说明抓不住。钉还要单独证明自己**在那个位置**杀得死。 | `--mutation-check` 与 `--discriminating`；「测试能发现缺陷」「钉有区分力」「断言的期望值独立」三条判据 |
@@ -105,6 +114,12 @@ itest 车道能被找到、也能用 `--include-itest` 跑起来，但 pytest �
 | PR 评论里的一张清单 | attest 的报告可复现：一条命令，同样的输入，同样的输出 |
 
 ## 两条命令
+
+<div align="center">
+  <img alt="attest 的两条线：线A 生成计划（req_plan.py new → 填不变式与判定点归属 → scaffold + check），线B 验收交付（readiness.py 跑目标仓库自己的测试车道、覆盖率闸与对账脚本，然后报出四档证据）"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.svg"
+       width="820">
+</div>
 
 **线A 写计划** —— `skills/attest/scripts/req_plan.py`：
 
@@ -236,7 +251,7 @@ attest 跑的是仓库自己的 test 命令。
 
 ## 报告长什么样
 
-attest 自己 fixture（`fixtures/ts-colocated`）的真实输出。工具的输出是中文 ——
+上面那张图就是 attest 自己 fixture（`fixtures/ts-colocated`）的真实输出。工具的输出是中文 ——
 判据名与结论行就是你终端里看到的东西：
 
 ```
@@ -251,12 +266,6 @@ attest 自己 fixture（`fixtures/ts-colocated`）的真实输出。工具的输
 结论：0 项阻塞 · 1 项待人工确认 · 13 项无信号 · 1 项实测通过（另有 6 条静态信号）
 退出码 1 = 有阻塞项，或关键判据（测试是否绿）没测到
 ```
-
-<div align="center">
-  <img alt="完整报告：四段（已实测 / 静态信号 / 未实测 / 本工具不判定）加三档结论 —— 由 attest 自己 fixture 的真实运行渲染"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
-       width="574">
-</div>
 
 看最后一行：**13 项无信号**，不是「13 项通过」。没测到的判据报的是「未实测」。
 它下面那行是规则，不是这次运行的结论：**有阻塞项，或关键判据没测到 ⇒ 退出码 1**。

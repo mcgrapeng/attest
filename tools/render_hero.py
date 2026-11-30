@@ -2,7 +2,9 @@
 """把一次真实运行渲染成首屏图（SVG，无第三方依赖）。
 
     python3 tools/render_hero.py            # → skills/attest/assets/hero.svg
-    python3 tools/render_hero.py --png      # 另存一份 PNG（需 Chrome）
+    # PNG 另存（需 Chrome）：把 hero.svg 放进一个 574×<高> 的页面里再截图
+    #   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless \
+    #     --screenshot=skills/attest/assets/hero.png --window-size=574,1216 <html>
 
 **为什么是折行而不是缩放**：GitHub 的 README 正文列宽约 838px，图按这个宽度渲染 ⇒
 图片里的有效字号 = 838 ÷ 最长行的列数（等宽字）。之前那张图是最长行约 90 列 ⇒ 有效字号
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import re
 import subprocess
 import sys
 import unicodedata
@@ -91,6 +94,8 @@ def report_text(fixture: str) -> list[str]:
     out = (r.stdout + r.stderr).rstrip("\n").splitlines()
     if not out:
         raise SystemExit("readiness 没有输出，hero 不做假图")
+    # 报告里印的是本机绝对路径（带用户名）—— 换成占位符，跟 README 的摘录一致
+    out = [re.sub(r"(仓库：)\s*/\S+", r"\1<repo root>", ln) for ln in out]
     return out
 
 

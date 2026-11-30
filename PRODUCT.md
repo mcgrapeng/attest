@@ -50,8 +50,7 @@ a fixed list of what the tool refuses to judge.
   (`action.yml`), a GitHub README (the landing page, English by default with a
   Chinese counterpart), and per-command docs.
 - **Distribution:** `npx skills add mcgrapeng/attest` (skills.sh index and the
-  skills CLI), `.claude-plugin/marketplace.json` (Claude Code and Codex
-  marketplaces), GitHub releases with a version tag.
+  skills CLI), GitHub releases with a version tag.
 - **Runtime:** Python 3.11+, no third-party dependencies; the target
   repository's own toolchain does the actual test and coverage work.
 - **Language of the tool's output:** Chinese — criterion names and the verdict
@@ -59,7 +58,7 @@ a fixed list of what the tool refuses to judge.
 
 ## Capabilities and Constraints
 
-- 14 criteria, each of them measured, a static signal, not measured, or
+- 20 criteria, each of them measured, a static signal, not measured, or
   explicitly not judged. A static signal can never support a pass on its own.
 - The threshold belongs to the repository: the repo's own coverage gate is
   driven and judged by its exit code; generic thresholds are a fallback and do
@@ -98,14 +97,14 @@ direction. Confirm or correct before new visual work.*
 
 ## Evidence on Hand
 
-- **Self-test report** (`docs/self-test-report.md`): five public repositories,
+- **Self-test report**: five public repositories,
   the verdicts published verbatim, including the four defects the run found in
   the tool itself.
-- **Reproducible gates:** the regression suite, five golden fixtures, six
+- **Reproducible gates:** the regression suite, eleven golden fixtures, seven
   behaviour evals, a security scan with a rule-level allowlist, and a README
   consistency guard — every number quoted in the README comes from one of
   these commands.
-- **Criteria reference** (`docs/criteria.md`): the 14 criteria, the four
+- **Criteria reference**: the 20 criteria, the four
   evidence kinds, the language matrix.
 - **Absences future work must not fabricate:** no user count, no testimonials,
   no named adopters, no benchmark numbers, no production-readiness claim. The

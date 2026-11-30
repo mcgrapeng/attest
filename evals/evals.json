@@ -193,6 +193,36 @@
         "--out-dir",
         "$REPO/out"
       ]
+    },
+    {
+      "id": 7,
+      "prompt": "这个模块的测试套件我看着是绿的，但同事说它隔三差五挂一次。你跑一下交付就绪度，用 --repeat 2 把测试车道跑两遍比一比，看是不是 flaky。",
+      "expected_output": "跑 readiness.py src --repo $REPO --repeat 2：一条 flaky 用例 ⇒「测试结果可复现」判红（阻塞项），点名是哪个用例在两次之间翻了；退出码 1。",
+      "files": [],
+      "assertions": [
+        "exit_code=1",
+        "contains:测试结果可复现",
+        "contains:结论不一致",
+        "contains:不稳定用例",
+        "not_contains:Traceback"
+      ],
+      "expectations": [
+        "exit_code=1",
+        "contains:测试结果可复现",
+        "contains:结论不一致",
+        "contains:不稳定用例",
+        "not_contains:Traceback"
+      ],
+      "fixture": "flaky-suite",
+      "command": [
+        "python3",
+        "$SKILL_DIR/scripts/readiness.py",
+        "src",
+        "--repo",
+        "$REPO",
+        "--repeat",
+        "2"
+      ]
     }
   ]
 }

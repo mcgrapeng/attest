@@ -18,7 +18,7 @@ the security scan.
 
 The skill lives in `skills/attest/` — `SKILL.md`, `scripts/` and `assets/`.
 Everything else at the repository root is development tooling for the skill
-(`fixtures/`, `evals/`, `docs/`, `.github/`) and the packaging entry points
+(`fixtures/`, `evals/`, `.github/`) and the packaging entry points
 (`install.py`, `package.py`).
 
 The skill is in a subdirectory on purpose: a `SKILL.md` at the repository root
@@ -191,22 +191,21 @@ not running". The CLI subcommand waits for the engine properly.
 
 ## What is being built next
 
-[docs/roadmap.md](docs/roadmap.md) lists the phases and where outside help is
-worth the most. Issues labelled *good first issue* are the smallest useful
-steps; a pull request that fixes something nobody filed is welcome too.
+Issues labelled *good first issue* are the smallest useful steps; a pull
+request that fixes something nobody filed is welcome too.
 
 The highest-value contributions right now, in order:
 
 | If you can… | The most useful contribution is… |
 | --- | --- |
-| Write Rust or Go | Port the readiness checker's module recognition (Phase 2 of the roadmap) |
+| Write Rust or Go | Port the readiness checker's module recognition |
 | Maintain a public repository | Let us run attest on it and publish the report |
 | Use an agent we do not support | Port the skill contract to that agent's plugin format |
 | Review the criteria | Argue with one — a criterion that cannot be argued with is a bug |
 | Write documentation | A language that is not English or Chinese yet |
 | Nothing above | Report a case where the tool was wrong, in either direction |
 
-The tool's own [self-test report](docs/self-test-report.md) is the model to
+The tool's own self-test report is the model to
 follow: run it against real repositories, publish the verdicts **including the
 ones that make the tool look wrong**, and file each one as an issue with the
 evidence attached.

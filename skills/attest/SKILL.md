@@ -28,7 +28,7 @@ metadata:
 ```bash
 python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
   [--plan <需求测试计划>] [--include-itest] [--test-tenant <名字或前缀>] \
-  [--mutation-check] [--json]
+  [--mutation-check] [--repeat <遍数>] [--json]
 ```
 
 `$SKILL_DIR` = 本 skill 所在目录（装在 `~/.agents/skills/attest` 时就是那个路径）。
@@ -42,6 +42,8 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
 | 判据 | 证据类别 | 怎么测（速查） |
 | --- | --- | --- |
 | 测试全绿 | 实测 | 跑项目自己的 test 命令 |
+| 测试结果可复现 | 实测 | 同一车道跑多遍，比两次结论（`--repeat 2`） |
+| 失败信息可定位 | 实测 | 失败的用例带上了期望值与实际值 |
 | 核心逻辑测试到位 | 实测 | 驱动仓库的覆盖率闸门 |
 | 测试能发现缺陷 | 实测 | 改坏源码再跑：红=杀得死（`--mutation-check`） |
 | 表结构基本合规 | 实测 | 查 PG catalog（主键/RLS/时区，有豁免） |
@@ -179,7 +181,10 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> [--plan <�
 - **不替代覆盖率看板**：它驱动仓库自己的闸门，读那个数字；仓库没有闸门时它自己测兜底。
 - **静态信号永远不能单独支撑「通过」**：需要一条实测判据通过。
 - **它不写断言**：`scaffold` 只生成结构与用例名，断言留给读过需求的 agent 或人。
-- **它不改你的仓库**（除 `scaffold`/`new`/`reconcile` 按你指定的位置写文件）。
+- **它不改你的仓库**：`readiness.py` 一个字节都不写（源码里没有写盘调用）。会写盘的是
+  计划命令 —— `new` 建计划文件、`upgrade` 与 `assign --apply` 原地改写它、`scaffold`
+  在 `--out-dir` 里写测试骨架、`baseline` 与 `reconcile` 在 `--out`（默认 `scripts/`）
+  里写对拍脚本。
 
 ## references
 

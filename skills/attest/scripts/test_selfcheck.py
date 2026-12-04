@@ -3,7 +3,8 @@
 
 守的是 selfcheck.py 的**契约**，不是它的实现细节：
 
-    - drop-test / inject-sleep / strip-observability 三种故障各自能让对应判据翻红
+    - drop-test / inject-sleep / strip-observability / drop-error-case
+      四种故障各自能让对应判据翻红
     - 判不出时如实报「没法证明」，不包装成「验证通过」
     - 绝不改用户仓库的任何文件
     - 判据 id 取自 readiness.py --json 的真实字段
@@ -24,6 +25,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SELFCHECK = HERE / "selfcheck.py"
 READINESS = HERE / "readiness.py"
+#: skill 在 skills/attest/ 下，仓库根再往上两级（黄金 fixture 在那里）
+ROOT = HERE.parents[2]
 FAILURES: list[str] = []
 TMPDIRS: list[Path] = []
 
@@ -215,6 +218,43 @@ def test_strip_observability_flips_unobservable() -> None:
            f"note 说清了为什么没法注入（实际：{f2['note']}）")
 
 
+def test_drop_error_case_flips_unexercised() -> None:
+    """R37：两个黄金 fixture 上，移除用例（保留 import）让「错误路径从未被测试触达」
+    从无发现翻成 warn，同时「导出的逻辑都有测试」**不**翻（那是 drop-test 的职责）。"""
+    print("\ndrop-error-case：移除用例（保留 import）⇒ 错误块不再被触达")
+    ran = 0
+    for name, need in (("fault-ts", "node"), ("fault-py", "pytest")):
+        repo = ROOT / "fixtures" / name
+        if not repo.is_dir():
+            print(f"  跳过 {name}（fixture 不在）")
+            continue
+        if not shutil.which(need):
+            print(f"  跳过 {name}（本机没有 {need}，跑不出覆盖率）")
+            continue
+        res = selfcheck.run_selfcheck("src", repo, faults=("drop-error-case",))
+        f = res["faults"][0]
+        if f["target"] is None:
+            # 环境缺口（没有 TS AST 后端 / 没有 pytest-cov）⇒ 如实说，不当成通过
+            print(f"  跳过 {name}：{f['note'][:90]}")
+            continue
+        ran += 1
+        expect(f["kind"] == "drop-error-case", f"{name}：产出 drop-error-case 记录")
+        expect(f["expected_check"] == "error_paths_unexercised",
+               f"{name}：预期判据是 error_paths_unexercised")
+        expect(f["before"] and not f["before"]["evidence"],
+               f"{name}：注入前无发现（evidence 为空）")
+        expect(f["after"] and f["after"]["status"] == "warn",
+               f"{name}：注入后 status 是 warn（实际 "
+               f"{(f['after'] or {}).get('status')}）")
+        expect(f["after"] and bool(f["after"]["evidence"]),
+               f"{name}：注入后有发现（evidence 非空）")
+        expect(f["flipped"] is True, f"{name}：flipped 为真")
+        expect(not any(c["id"] == "uncovered-exports" for c in f["changed"]),
+               f"{name}：uncovered-exports 没翻（那是 drop-test 的职责）")
+        expect(res["verdict"] == "反向验证通过", f"{name}：结论是「反向验证通过」")
+    print(f"  （实际判定了 {ran} 个 fixture）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -223,6 +263,7 @@ def main() -> int:
 
     test_with_deps_links_dependencies()
     test_strip_observability_flips_unobservable()
+    test_drop_error_case_flips_unexercised()
 
     # ---------------------------------------------------------- 黑盒
     print("黑盒：selfcheck 不 import readiness 的内部函数")
@@ -401,8 +442,8 @@ def main() -> int:
         j = {}
     expect(isinstance(j, dict) and j.get("verdict") == "反向验证通过",
            "CLI --json 输出可解析且结论正确")
-    expect(isinstance(j.get("faults"), list) and len(j["faults"]) == 3,
-           "CLI --json 输出里有三条故障记录")
+    expect(isinstance(j.get("faults"), list) and len(j["faults"]) == 4,
+           "CLI --json 输出里有四条故障记录")
     f = (j.get("faults") or [{}])[0]
     for key in ("kind", "target", "flipped", "before", "after"):
         expect(key in f, f"--json 的 fault 条目里有 {key} 字段")

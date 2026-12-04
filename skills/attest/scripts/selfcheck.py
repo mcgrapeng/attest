@@ -2,7 +2,8 @@
 """反向验证（self-check）：证明这套判据抓得住东西。
 
     python3 scripts/selfcheck.py <模块路径> --repo <项目根> \
-        [--fault drop-test|inject-sleep|strip-observability|all] [--json]
+        [--fault drop-test|inject-sleep|strip-observability|drop-error-case|all]
+        [--json]
 
 做法：把目标仓库**复制**到临时目录（绝不改用户仓库），往副本里注入一个
 **已知缺陷**，再跑一遍判据，看它从绿翻红。
@@ -13,10 +14,14 @@
                  ⇒「测试卫生」应当从 pass 翻成 warn
     strip-observability  剥掉一个错误处理块里的可观测性调用（日志 / 错误上报 / 指标）
                  ⇒「错误处理缺可观测性」应当从**无发现**翻成 warn（有发现）
+    drop-error-case      移除测试用例，**保留测试文件与它的 import**
+                 ⇒「错误路径从未被测试触达」应当从**无发现**翻成 warn（有发现）
+                 （模块仍被 import 加载 ⇒ 行级覆盖率仍产出；导出仍被 import 引用
+                   ⇒「导出的逻辑都有测试」**不**翻 —— 那是 drop-test 的职责）
 
-`strip-observability` 的翻红口径与另两种不同：那条判据的 status 恒为
-`warn` / `untested`（静态信号不单独支撑「通过」），永远不会出现 pass ⇒
-按**证据条目**判：无发现（evidence 为空）→ 有发现（evidence 非空）。
+`strip-observability` 与 `drop-error-case` 的翻红口径与另两种不同：那两条判据的
+status 恒为 `warn` / `untested`（静态信号不单独支撑「通过」），永远不会出现 pass
+⇒ 按**证据条目**判：无发现（evidence 为空）→ 有发现（evidence 非空）。
 
 黑盒：判据结果全部来自 `readiness.py <模块> --repo <副本> --json` 的
 `checks` 数组 —— 本文件**不 import** readiness 的内部函数（它正在被改，
@@ -54,15 +59,22 @@ from module_names import module_tokens  # noqa: E402
 ID_UNCOVERED_EXPORTS = "uncovered-exports"
 ID_HYGIENE = "hygiene"
 ID_UNOBSERVABLE = "error_handling_unobservable"
+ID_UNEXERCISED = "error_paths_unexercised"
 
-FAULT_KINDS = ("drop-test", "inject-sleep", "strip-observability")
+FAULT_KINDS = ("drop-test", "inject-sleep", "strip-observability",
+               "drop-error-case")
 
 #: 每种故障预期翻红的判据（`all` 逐个跑；翻红口径见 _flipped）
 EXPECTED_CHECK = {
     "drop-test": ID_UNCOVERED_EXPORTS,
     "inject-sleep": ID_HYGIENE,
     "strip-observability": ID_UNOBSERVABLE,
+    "drop-error-case": ID_UNEXERCISED,
 }
+
+#: 预期判据的 status 恒为 warn / untested（静态信号不单独支撑「通过」）⇒
+#: 永远不会出现 pass，按「无发现 → 有发现」判翻红（见 _flipped）。
+EVIDENCE_BASED_KINDS = frozenset({"strip-observability", "drop-error-case"})
 
 #: 反向验证要软链进副本的依赖目录（多一个 Rust 的 target/）。
 SELFCHECK_DEP_DIRS = ("node_modules", ".venv", "venv", "target")
@@ -589,19 +601,165 @@ def _pick_strip_target(copy_root: Path, module_rel: str
                      "剥掉它会留下语法错误，不注入")
 
 
+# ---------------------------------------------------------------- 移除用例
+
+
+#: 用例调用只在**行首**认（跳过注释与字符串里的 `test(` / `it(`）。
+#: shortcut: 行内的 `test(...)`（如 `await t.test(...)`、写在字符串里的示例）不认，
+#:           要支持时得换成真正的解析器；认不出就少移一个用例，判据照样会翻红。
+_JS_CASE_CALL_RE = re.compile(r"(?m)^[ \t]*(?:test|it)(?:\.\w+)*[ \t]*\(")
+
+#: 移除用例后补一个**不触达被测模块**的占位用例 —— 没有它 pytest 一个用例都收集不到
+#: （退出码 5）⇒ 不产出覆盖率报告 ⇒ 判据退化成「判不了」，注入就白做了。
+_JS_PLACEHOLDER = ('test("selfcheck: 用例已移除（不触达被测模块）", () => {});\n')
+_PY_PLACEHOLDER = "def test_selfcheck_cases_removed():\n    pass\n"
+
+
+def _skip_js_string(text: str, i: int) -> int:
+    """从开引号处跳到闭引号之后（不处理模板字符串里的嵌套反引号）。"""
+    quote = text[i]
+    j = i + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == quote:
+            return j + 1
+        j += 1
+    return j
+
+
+def _js_case_spans(text: str) -> list[tuple[int, int]]:
+    """每个 `test(...)` / `it(...)` 语句的 `[起, 止)` 字符区间。"""
+    spans: list[tuple[int, int]] = []
+    for m in _JS_CASE_CALL_RE.finditer(text):
+        j = m.end() - 1                     # 指向 '('
+        depth = 0
+        while j < len(text):
+            ch = text[j]
+            if ch in "\"'`":
+                j = _skip_js_string(text, j)
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        while j < len(text) and text[j] in " \t":
+            j += 1
+        if j < len(text) and text[j] == ";":
+            j += 1
+        spans.append((m.start(), j))
+    return spans
+
+
+def _py_case_spans(text: str) -> list[tuple[int, int]] | None:
+    """每个 `def test*` 的 `[起行, 止行]`（含装饰器）；解析失败返回 None。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    spans: list[tuple[int, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test"):
+            continue
+        start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        spans.append((start, node.end_lineno or node.lineno))
+    return spans
+
+
+def _drop_error_cases(text: str, path: Path) -> tuple[str | None, int]:
+    """移除全部用例、保留 import 与其它顶层代码，再补一个占位用例。
+
+    返回 `(新内容, 移除了几个用例)`；移不动或改坏了返回 `(None, 0)`。
+    """
+    if path.suffix in (".py", ".pyi"):
+        spans = _py_case_spans(text)
+        if not spans:
+            return None, 0
+        lines = text.splitlines(keepends=True)
+        drop: set[int] = set()
+        for a, b in spans:
+            drop.update(range(a, b + 1))
+        kept = [ln for i, ln in enumerate(lines, 1) if i not in drop]
+        new = "".join(kept).rstrip("\n") + "\n\n\n" + _PY_PLACEHOLDER
+        try:
+            ast.parse(new)
+        except SyntaxError:
+            return None, 0
+        return new, len(spans)
+
+    spans_js = _js_case_spans(text)
+    if not spans_js:
+        return None, 0
+    out, pos = [], 0
+    for a, b in spans_js:
+        out.append(text[pos:a])
+        pos = b
+    out.append(text[pos:])
+    return "".join(out).rstrip("\n") + "\n\n" + _JS_PLACEHOLDER, len(spans_js)
+
+
+def _pick_error_case_target(copy_root: Path, module_rel: str,
+                            symbols: list[str]) -> tuple[Path | None, str]:
+    """挑一个「移除用例后错误块不再被触达、但导出仍被 import 引用」的测试文件。"""
+    files = _module_source_files(copy_root / module_rel, copy_root)
+    if not files:
+        return None, "副本里没有可分析的模块源码"
+    an = error_blocks.extract_error_blocks(copy_root, files)
+    if an.level != "L3":
+        return None, (f"错误处理块抽取等级 {an.level}（{an.note}）—— 块范围不可信，"
+                      f"不注入（缺能力绝不假装注入过）")
+    if not an.blocks:
+        return None, "模块源码里没有识别出错误处理块 —— 没有可演示的对象"
+
+    mod_dir = copy_root / module_rel
+    cands = _module_test_files(mod_dir)
+    if not cands:
+        tokens = _module_tokens(copy_root, module_rel)
+        cands = [p for p in _repo_test_files(copy_root)
+                 if module_names.mentions_module(p, tokens)]
+    if not cands:
+        return None, ("副本里没有这个模块的测试文件"
+                      "（模块目录里没有，仓库级测试目录里也没有提到这个模块的）")
+
+    why = "测试文件里没有可移除的用例"
+    for p in cands:
+        new_text, n = _drop_error_cases(_read(p), p)
+        if new_text is None:
+            continue
+        lost = [s for s in symbols if not _mentions(new_text, s)]
+        if lost:
+            # 导出只在用例体里被引用 ⇒ 移除用例会让「导出的逻辑都有测试」翻红，
+            # 那是 drop-test 的职责；这种文件不能拿来演示本条判据。
+            why = (f"{p.name} 的导出符号只在用例体里被引用（{', '.join(lost)}）—— "
+                   f"移除用例会连带把「导出的逻辑都有测试」弄红，不注入")
+            continue
+        return p, (f"{p.name} 里移除 {n} 个用例（保留 import 与文件）⇒ 模块仍被加载、"
+                   f"覆盖率仍产出，错误块不再被触达 ⇒「{ID_UNEXERCISED}」"
+                   f"应当从无发现翻成有发现；导出仍被 import 引用 ⇒"
+                   f"「{ID_UNCOVERED_EXPORTS}」不该翻")
+    return None, why
+
+
 # ---------------------------------------------------------------- 主流程
 
 
 def _flipped(kind: str, before: dict | None, after: dict | None) -> bool:
     """这次注入算不算翻红。
 
-    `strip-observability` 走**证据条目**口径：那条判据的 status 恒为 warn /
+    `EVIDENCE_BASED_KINDS` 走**证据条目**口径：那两条判据的 status 恒为 warn /
     untested（静态信号不单独支撑「通过」），永远不会出现 pass ⇒ 判
     「无发现（evidence 为空）→ 有发现（evidence 非空且状态在红档）」。
     """
     if not before or not after:
         return False
-    if kind == "strip-observability":
+    if kind in EVIDENCE_BASED_KINDS:
         return (not before.get("evidence") and bool(after.get("evidence"))
                 and after.get("status") in RED_STATUS)
     return before.get("status") == "pass" and after.get("status") in RED_STATUS
@@ -609,19 +767,20 @@ def _flipped(kind: str, before: dict | None, after: dict | None) -> bool:
 
 def _flip_note(kind: str, before: dict | None, after: dict | None) -> str:
     """没翻红时把原因说清楚（不猜、不包装成通过）。"""
+    cid = EXPECTED_CHECK[kind]
     if before is None:
-        return f"；副本里没有判据 {EXPECTED_CHECK[kind]}（readiness 的判据集合变了？）"
-    if kind == "strip-observability":
+        return f"；副本里没有判据 {cid}（readiness 的判据集合变了？）"
+    if kind in EVIDENCE_BASED_KINDS:
         if before.get("evidence"):
-            return f"；注入前 {ID_UNOBSERVABLE} 就已有发现，无法演示从无发现翻成有发现"
+            return f"；注入前 {cid} 就已有发现，无法演示从无发现翻成有发现"
         if before.get("status") not in ("pass", "warn"):
-            return (f"；注入前 {ID_UNOBSERVABLE} 是 {before.get('status')}"
+            return (f"；注入前 {cid} 是 {before.get('status')}"
                     f"（不是可判状态），无法演示翻红")
-        return f"；注入后 {ID_UNOBSERVABLE} 仍是无发现（没翻红）"
+        return f"；注入后 {cid} 仍是无发现（没翻红）"
     if before.get("status") != "pass":
-        return (f"；注入前 {EXPECTED_CHECK[kind]} 就是 {before.get('status')}"
+        return (f"；注入前 {cid} 就是 {before.get('status')}"
                 f"（不是绿的），无法演示从绿翻红")
-    return f"；注入后 {EXPECTED_CHECK[kind]} 仍是 {(after or {}).get('status')}（没翻红）"
+    return f"；注入后 {cid} 仍是 {(after or {}).get('status')}（没翻红）"
 
 
 def _fault_result(kind: str, target: str | None, flipped: bool,
@@ -736,6 +895,20 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
             if new_text is None:
                 return res(kind, rel, False, None, None, [],
                            "剥掉可观测性调用后文件解析不过（Python ast 校验）—— 不注入")
+            try:
+                target.write_text(new_text, encoding="utf-8")
+            except OSError as e:
+                return res(kind, rel, False, None, None, [],
+                           f"写不进去目标文件：{e}")
+        elif kind == "drop-error-case":
+            target, note = _pick_error_case_target(copy_root, module_rel, symbols)
+            if target is None:
+                return res(kind, None, False, None, None, [], note)
+            rel = str(target.relative_to(copy_root))
+            new_text, _n = _drop_error_cases(_read(target), target)
+            if new_text is None:
+                return res(kind, rel, False, None, None, [],
+                           "移除用例后文件解析不过（Python ast 校验）—— 不注入")
             try:
                 target.write_text(new_text, encoding="utf-8")
             except OSError as e:
@@ -891,7 +1064,7 @@ def _print_human(res: dict) -> None:
             print(f"  {f['expected_check']}："
                   f"{f['before']['status']} → {f['after']['status']}"
                   f"  {'✔ 翻红' if f['flipped'] else '✘ 没翻红'}")
-            if f["kind"] == "strip-observability":
+            if f["kind"] in EVIDENCE_BASED_KINDS:
                 print(f"    发现条数：{len(f['before'].get('evidence') or [])} → "
                       f"{len(f['after'].get('evidence') or [])}"
                       f"（这条判据的 status 恒为 warn / untested，"
@@ -921,7 +1094,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--repo", default=".", help="仓库根")
     ap.add_argument("--fault", default="all",
                     choices=("drop-test", "inject-sleep",
-                             "strip-observability", "all"),
+                             "strip-observability", "drop-error-case", "all"),
                     help="注入哪种故障（默认 all）")
     ap.add_argument("--skill-root", default=None,
                     help="skill 根目录（默认取本文件的上级）")

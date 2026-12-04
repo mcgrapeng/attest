@@ -19,20 +19,24 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from req_plan import (  # noqa: E402
     NOT_JUDGED_ITEMS,
     PLAN_FORMAT_V2,
+    Plan,
+    _RESIDUAL_COLUMN_RE,
     _vague_waiver,
     _waiver_for,
     case_matches,
     derive_plan_analysis,
     detect_plan_format,
+    fault_section_errors,
     module_source_files,
     parse_detail_rows,
+    parse_fault_rows,
     parse_pins,
     parse_plan,
     pin_violation,
@@ -40,6 +44,7 @@ from req_plan import (  # noqa: E402
 )
 from decision_points import HIGH_RISK_KINDS, dp_key, normalize_dp_id  # noqa: E402
 import discriminate  # noqa: E402
+import fault_inject  # noqa: E402
 import module_names  # noqa: E402
 from module_names import module_tokens  # noqa: E402
 import mutation_check  # noqa: E402
@@ -1116,6 +1121,295 @@ def run_coverage(m: Module, timeout: int = 120,
     if notes:
         note += "；" + "；".join(notes[:3])
     return cov, failed, setup_errors, note
+
+
+# ---------------------------------------------------------------- 实测：故障注入车道
+#
+# 故障车道回答的是「故障下测试是否仍绿」，所以用仓库**自己的聚合测试命令**整条跑
+# （一次跑全部测试），不做逐文件拆分 —— 逐文件拆分是为了覆盖率可复现（每文件独立
+# 进程、node 的覆盖率合并不竞态），故障注入不需要覆盖率数字，成本从
+# 「故障点数 × 测试文件数」降到「故障点数 + 1」。
+#
+# 归因严格按「基线绿 + 注入后红」判，**不看失败文本** —— 文本里的 ECONNREFUSED
+# 之类只作辅助信息写进 detail（与 `_classify_run` 把「环境没就绪」与「用例真失败」
+# 分开是同一条原则）。
+#
+# 补丁与规格全在临时目录里，跑完即删 —— attest 绝不往目标仓库里写补丁。
+
+
+@dataclass
+class FaultRun:
+    """一个故障点注入跑完的结果。"""
+
+    fault_id: str
+    injected: bool
+    green: bool
+    asserted: bool
+    unsupported_reason: str
+    error_message: str
+    detail: str
+    rows_before: int | None = None
+    rows_after: int | None = None
+
+
+@dataclass
+class FaultLaneResult:
+    """整条故障车道的结果。"""
+
+    baseline_green: bool
+    baseline_detail: str
+    runs: list[FaultRun] = field(default_factory=list)
+    setup_error: str = ""
+
+
+#: 注入没被观测到时必须说清的可能原因 —— 补丁在 worker 里没生效这件事补丁自己
+#: 不知道，只有车道能表述（否则「没故障所以绿」会被当成真绿）。
+_NO_INJECTION_REASONS = (
+    "① 宿主可能用了补丁未拦截的客户端（例如 Node < 18 上的全局 fetch）；"
+    "② 测试没触达这个 target（target 精确匹配，不匹配就不注入）；"
+    "③ 补丁没被加载（NODE_OPTIONS / PYTHONPATH 没生效，或测试在补丁加载前就退出了）"
+)
+
+
+def _js_test_script(m: Module) -> str | None:
+    """工作区 `package.json` 里声明的 `scripts.test`（没有就 None）。"""
+    if not m.workspace:
+        return None
+    try:
+        pkg = json.loads((m.workspace / "package.json").read_text(
+            encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(pkg, dict):
+        return None
+    cmd = (pkg.get("scripts") or {}).get("test")
+    return cmd.strip() if isinstance(cmd, str) and cmd.strip() else None
+
+
+def aggregate_test_command(m: Module, root: Path) -> tuple[str, list[str]] | None:
+    """仓库自己的**聚合**测试命令与附加参数；拿不到返回 `None`。
+
+    整条命令一次跑全部测试 —— 与逐文件那条路（`project_test_cmd` + `run_coverage`）
+    是两件事：那条拆文件是为了覆盖率可复现，故障注入要的是「故障下是否仍绿」。
+    """
+    cmd = _js_test_script(m)
+    if cmd:
+        return cmd, []
+    pj = root / "pyproject.toml"
+    if pj.is_file() and "pytest" in pj.read_text(encoding="utf-8",
+                                               errors="replace"):
+        exe, tests = python_test_cmd(m, root)
+        if exe:
+            return exe, list(tests)
+    mk = root / "Makefile"
+    if mk.is_file() and re.search(r"^test\s*:(?!=)",
+                                  mk.read_text(encoding="utf-8",
+                                               errors="replace"), re.M):
+        return "make test", []
+    return None
+
+
+def _fault_lane_env(ws: Path, extra: dict[str, str] | None = None
+                    ) -> dict[str, str]:
+    """车道子进程环境：白名单 + 工作区自己的 `node_modules/.bin`（同 `run_gate`）。"""
+    env = child_env(extra)
+    bin_dir = ws / "node_modules" / ".bin"
+    if bin_dir.is_dir():
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def _run_aggregate(ws: Path, cmd: str, extra: list[str],
+                   env: dict[str, str], timeout: int) -> tuple[int, str]:
+    """整条聚合命令跑一遍 ⇒ (退出码, 输出)。
+
+    复合脚本（`xo && node --test`）整条交给 shell —— 故障车道要的就是"整条跑"，
+    拆开挑一段跑等于换了一条命令。
+    """
+    import shlex
+    full = cmd + "".join(" " + shlex.quote(a) for a in extra)
+    try:
+        r = subprocess.run(["/bin/sh", "-c", full], cwd=ws, capture_output=True,
+                           text=True, encoding="utf-8", timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return 124, f"聚合测试命令超时（{timeout}s）"
+    except FileNotFoundError as e:
+        return 127, f"聚合测试命令跑不起来（{e.filename}）"
+    return r.returncode, r.stdout + r.stderr
+
+
+def _fault_error_key(msg: str) -> tuple[str, str] | None:
+    """报红 ⇒ (规则, 故障点 id)，用来给两边重叠的报红去重。
+
+    `fault_section_errors` 与 `compile_spec` 有三条规则重叠（id 重复 / target 不合法 /
+    期望行为为空），只是前缀与措辞不同 —— 不去重的话一行坏数据会出 2–3 条红。
+    认不出规则的报红返回 `None`（不参与去重，原样保留）。
+    """
+    mm = re.search(r"故障点 (\S+?)：", msg)
+    fid = mm.group(1) if mm else ""
+    if "重复" in msg:
+        return ("dup-id", fid)
+    if "target" in msg:
+        return ("target", fid)
+    if "expect" in msg or "期望" in msg:
+        return ("expect", fid)
+    return None
+
+
+def _fault_detail(baseline_green: bool, spec: fault_inject.FaultSpec,
+                  flog: fault_inject.FaultLog, green: bool, out: str) -> str:
+    """一个故障点的 detail：注入是否生效 + 归因结论 + 辅助信息。"""
+    parts: list[str] = []
+    if not baseline_green:
+        parts.append("基线已红（无注入时测试就没过）⇒ 本次结果不可归因到这个故障点")
+    if flog.injected:
+        parts.append(f"注入生效（{spec.kind} {spec.mode} → {spec.target}）")
+    elif not flog.unsupported and not flog.errors:
+        parts.append("未观测到注入事件（不能当作「没故障所以绿」）：观测日志里既没有 "
+                     "injected，也没有 unsupported / error。可能原因："
+                     + _NO_INJECTION_REASONS)
+    if flog.unsupported:
+        parts.append("补丁如实记了 unsupported（拦不到）："
+                     + "；".join(sorted(flog.unsupported.values())))
+    if flog.errors:
+        parts.append("补丁报 error：" + "；".join(sorted(flog.errors.values())))
+    if baseline_green:
+        parts.append("故障下测试仍绿" if green else "故障下测试变红")
+    fails = _failed_tests_detail(out) or _failed_tests(out)
+    if fails:
+        parts.append("失败用例（辅助信息，不作判定依据）：" + "；".join(fails[:3]))
+    return "；".join(parts)
+
+
+def _residual_where(residual: str) -> str | None:
+    """残留判定 ⇒ SQL 的 WHERE 子句（`count` ⇒ 空串）；写法认不出返回 `None`。"""
+    raw = (residual or "").strip()
+    if raw.lower() == "count":
+        return ""
+    mm = _RESIDUAL_COLUMN_RE.match(raw)
+    if not mm:
+        return None
+    col = '"' + mm.group(1).replace('"', '""') + '"'
+    vals = ", ".join("'" + v.strip().replace("'", "''") + "'"
+                     for v in mm.group(2).split(",") if v.strip())
+    return f" WHERE {col} IN ({vals})" if vals else None
+
+
+def _residual_rows(url: str, tables: dict[str, str]) -> int | None:
+    """按残留判定查行数（多张表求和）；查不了返回 `None`（不猜）。"""
+    if not url or not tables or not shutil.which("psql") or not pg_env(url):
+        return None
+    total = 0
+    for table, residual in sorted(tables.items()):
+        where = _residual_where(residual or "count")
+        if where is None:
+            return None
+        name = '"' + table.replace('"', '""') + '"'
+        rows = _psql(url, f"SELECT count(*) FROM {name}{where};")
+        if not rows:
+            return None
+        try:
+            total += int(rows[0].strip())
+        except ValueError:
+            return None
+    return total
+
+
+def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
+                   timeout: int = 600,
+                   plan: Plan | None = None,
+                   tables: dict[str, str] | None = None,
+                   db_env_var: str = "DATABASE_URL") -> FaultLaneResult:
+    """跑一遍无注入基线，再逐个故障点各注入一次（一次只注入一个）。
+
+    `specs` 是要注入的故障点；给了 `plan` 就额外按计划核对故障策略节
+    （`fault_section_errors` + `compile_spec`，重叠的报红去重），报红非空时直接返回
+    `setup_error` —— 只走 `parse_fault_rows` 会把「表格中断、后面的行没解析」重新
+    变成不可见。`specs` 为空时用计划编译出来的规格。
+
+    `tables`（表名 → 残留判定）给了就在基线之前与每个故障点跑完之后各查一次行数；
+    连接串取**测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查
+    schema 用的，可能是另一个库）。
+    """
+    import tempfile
+    got = aggregate_test_command(m, root)
+    if got is None:
+        return FaultLaneResult(False, "", [], "拿不到仓库自己的聚合测试命令"
+                               "（package.json 没有 scripts.test；Python 仓既没有 "
+                               "pytest 配置也没有 Makefile 的 test 目标）")
+    base_cmd, extra = got
+    ws = m.workspace or root
+    env0 = _fault_lane_env(ws)
+    rows_before = (_residual_rows(env0.get(db_env_var, ""), tables)
+                   if tables else None)
+
+    # 基线：无注入（不设规格、不设日志路径 —— 补丁没有规格时是完全静默的 no-op）。
+    code, out = _run_aggregate(ws, base_cmd, extra, env0, timeout)
+    baseline_green = code == 0
+    fails = _failed_tests_detail(out) or _failed_tests(out)
+    baseline_detail = f"基线（无注入）：`{base_cmd}` 退出码 {code}"
+    if fails:
+        baseline_detail += "；失败用例：" + "；".join(fails[:3])
+    elif not baseline_green and out.strip():
+        baseline_detail += "；" + " ".join(out.split())[-200:]
+
+    if plan is not None:
+        section_errs = fault_section_errors(plan)
+        plan_specs, compile_errs = fault_inject.compile_spec(
+            [asdict(r) for r in parse_fault_rows(plan)])
+        keys = {k for k in (_fault_error_key(e) for e in section_errs) if k}
+        merged = section_errs + [e for e in compile_errs
+                                 if _fault_error_key(e) not in keys]
+        if merged:
+            return FaultLaneResult(baseline_green, baseline_detail, [],
+                                   "；".join(merged))
+        specs = specs or plan_specs
+    if not specs:
+        return FaultLaneResult(baseline_green, baseline_detail, [],
+                               "没有可注入的故障点")
+
+    node_repo = _js_test_script(m) is not None
+    runs: list[FaultRun] = []
+    with tempfile.TemporaryDirectory(prefix="attest-fault-") as td:
+        tmp = Path(td)
+        patch = tmp / (fault_inject.NODE_PATCH_NAME if node_repo
+                       else "sitecustomize.py")
+        src = (fault_inject.node_patch_path() if node_repo
+               else fault_inject.python_patch_path())
+        if not src.is_file():
+            return FaultLaneResult(baseline_green, baseline_detail, [],
+                                   f"找不到注入补丁：{src}")
+        # 补丁拷进临时目录 —— attest 绝不往目标仓库里写补丁。
+        shutil.copyfile(src, patch)
+        for i, spec in enumerate(specs):
+            log = tmp / f"fault-{i}.log"
+            env = _fault_lane_env(ws, {
+                fault_inject.ENV_SPEC: fault_inject.dump_spec([spec]),
+                fault_inject.ENV_LOG: str(log),
+            })
+            if node_repo:
+                env["NODE_OPTIONS"] = f'--require "{patch}"'
+            else:
+                old = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = (f"{tmp}{os.pathsep}{old}" if old
+                                     else str(tmp))
+            code, out = _run_aggregate(ws, base_cmd, extra, env, timeout)
+            flog = fault_inject.parse_log(log)
+            green = code == 0
+            runs.append(FaultRun(
+                fault_id=spec.id,
+                injected=spec.id in flog.injected,
+                green=green,
+                asserted=spec.id in flog.asserted,
+                unsupported_reason=flog.unsupported.get(spec.id, ""),
+                error_message=(flog.errors.get(spec.id)
+                               or flog.errors.get("", "")),
+                detail=_fault_detail(baseline_green, spec, flog, green, out),
+                rows_before=rows_before,
+                rows_after=(_residual_rows(env0.get(db_env_var, ""), tables)
+                            if tables else None),
+            ))
+    return FaultLaneResult(baseline_green, baseline_detail, runs)
 
 
 # ---------------------------------------------------------------- 实测：PG 表结构

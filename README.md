@@ -420,7 +420,7 @@ than buried in a document:
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
-Every number in this repository comes from a command you can re-run: **47 / 47** regression suites, **11 / 11** golden fixtures, **7 / 7** behaviour evals, **0** security findings outside a rule-level allowlist.
+Every number in this repository comes from a command you can re-run: **47 / 47** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
 
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:

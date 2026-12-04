@@ -3,7 +3,7 @@
 
 守的是 selfcheck.py 的**契约**，不是它的实现细节：
 
-    - drop-test / inject-sleep 两种故障各自能让对应判据从绿翻红
+    - drop-test / inject-sleep / strip-observability 三种故障各自能让对应判据翻红
     - 判不出时如实报「没法证明」，不包装成「验证通过」
     - 绝不改用户仓库的任何文件
     - 判据 id 取自 readiness.py --json 的真实字段
@@ -133,6 +133,26 @@ def make_test_dir_repo(root: Path) -> None:
           "});\n")
 
 
+def make_error_block_repo(root: Path) -> None:
+    """Python 仓：模块里有一个**带可观测性调用**的错误处理块，测试触达了它。"""
+    write(root / "pyproject.toml",
+          '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+    write(root / "src" / "pkg" / "__init__.py", "")
+    write(root / "src" / "pkg" / "core.py",
+          "import logging\n\n"
+          "logger = logging.getLogger(__name__)\n\n\n"
+          "def load(value):\n"
+          "    try:\n"
+          "        return int(value)\n"
+          "    except ValueError as err:\n"
+          "        logger.warning('load 降级：%s', err)\n"
+          "        return 0\n")
+    write(root / "tests" / "test_core.py",
+          "from pkg.core import load\n\n\n"
+          "def test_load_falls_back_on_bad_input():\n"
+          "    assert load('x') == 0\n")
+
+
 # ---------------------------------------------------------------- 用例
 
 
@@ -162,6 +182,39 @@ def test_with_deps_links_dependencies() -> None:
     expect(not linked2, "原仓库没有依赖目录时不软链")
 
 
+def test_strip_observability_flips_unobservable() -> None:
+    print("\n错误处理块：strip-observability 让「错误处理缺可观测性」"
+          "从无发现翻成有发现")
+    repo = mkdtemp()
+    make_error_block_repo(repo)
+    before_snapshot = snapshot(repo)
+    res = selfcheck.run_selfcheck("src", repo, faults=("strip-observability",))
+    f = res["faults"][0]
+    expect(f["kind"] == "strip-observability",
+           "产出 strip-observability 这一条故障记录")
+    expect(f["target"] == "src/pkg/core.py",
+           f"目标选中了带可观测性的源码（实际 {f['target']}）")
+    expect(f["expected_check"] == "error_handling_unobservable",
+           "预期翻红的判据是 error_handling_unobservable")
+    expect(f["before"] and not f["before"]["evidence"], "注入前无发现")
+    expect(f["after"] and f["after"]["status"] == "warn", "注入后是 warn")
+    expect(f["after"] and f["after"]["evidence"], "注入后有发现")
+    expect(f["flipped"] is True, "flipped 为真（按发现条数判，不按 pass → 红）")
+    expect(res["verdict"] == "反向验证通过", "结论是「反向验证通过」")
+    expect(res["exit_code"] == 0, "退出码 0")
+    expect(snapshot(repo) == before_snapshot, "用户仓库没被改过")
+
+    print("\n没有错误处理块的仓：如实报没有可注入的目标")
+    plain = mkdtemp()
+    make_python_repo(plain)
+    res2 = selfcheck.run_selfcheck("src", plain, faults=("strip-observability",))
+    f2 = res2["faults"][0]
+    expect(f2["target"] is None and f2["flipped"] is False,
+           "没有目标就不算翻红")
+    expect("没有识别出错误处理块" in f2["note"],
+           f"note 说清了为什么没法注入（实际：{f2['note']}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -169,6 +222,7 @@ def main() -> int:
         pass
 
     test_with_deps_links_dependencies()
+    test_strip_observability_flips_unobservable()
 
     # ---------------------------------------------------------- 黑盒
     print("黑盒：selfcheck 不 import readiness 的内部函数")
@@ -347,8 +401,8 @@ def main() -> int:
         j = {}
     expect(isinstance(j, dict) and j.get("verdict") == "反向验证通过",
            "CLI --json 输出可解析且结论正确")
-    expect(isinstance(j.get("faults"), list) and len(j["faults"]) == 2,
-           "CLI --json 输出里有两条故障记录")
+    expect(isinstance(j.get("faults"), list) and len(j["faults"]) == 3,
+           "CLI --json 输出里有三条故障记录")
     f = (j.get("faults") or [{}])[0]
     for key in ("kind", "target", "flipped", "before", "after"):
         expect(key in f, f"--json 的 fault 条目里有 {key} 字段")

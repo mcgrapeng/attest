@@ -1,0 +1,8 @@
+[project]
+name = "fixture-fault-py"
+version = "0.0.0"
+description = "fixture：带可注入故障点的 Python 仓"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

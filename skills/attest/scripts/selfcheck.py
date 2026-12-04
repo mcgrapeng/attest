@@ -2,7 +2,7 @@
 """反向验证（self-check）：证明这套判据抓得住东西。
 
     python3 scripts/selfcheck.py <模块路径> --repo <项目根> \
-        [--fault drop-test|inject-sleep|all] [--json]
+        [--fault drop-test|inject-sleep|strip-observability|all] [--json]
 
 做法：把目标仓库**复制**到临时目录（绝不改用户仓库），往副本里注入一个
 **已知缺陷**，再跑一遍判据，看它从绿翻红。
@@ -11,6 +11,12 @@
                  ⇒「导出的逻辑都有测试」应当从 pass 翻成 fail
     inject-sleep 在一个测试文件里插入固定等待（flaky 的来源）
                  ⇒「测试卫生」应当从 pass 翻成 warn
+    strip-observability  剥掉一个错误处理块里的可观测性调用（日志 / 错误上报 / 指标）
+                 ⇒「错误处理缺可观测性」应当从**无发现**翻成 warn（有发现）
+
+`strip-observability` 的翻红口径与另两种不同：那条判据的 status 恒为
+`warn` / `untested`（静态信号不单独支撑「通过」），永远不会出现 pass ⇒
+按**证据条目**判：无发现（evidence 为空）→ 有发现（evidence 非空）。
 
 黑盒：判据结果全部来自 `readiness.py <模块> --repo <副本> --json` 的
 `checks` 数组 —— 本文件**不 import** readiness 的内部函数（它正在被改，
@@ -25,6 +31,7 @@ import 会造成耦合与竞态）。
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -35,6 +42,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import error_blocks  # noqa: E402
 import module_names  # noqa: E402
 import proc_env  # noqa: E402
 from dep_links import link_deps  # noqa: E402
@@ -45,8 +53,16 @@ from module_names import module_tokens  # noqa: E402
 #: 判据 id —— readiness.py --json 的 checks[].key（也兼容未来的 checks[].id）
 ID_UNCOVERED_EXPORTS = "uncovered-exports"
 ID_HYGIENE = "hygiene"
+ID_UNOBSERVABLE = "error_handling_unobservable"
 
-FAULT_KINDS = ("drop-test", "inject-sleep")
+FAULT_KINDS = ("drop-test", "inject-sleep", "strip-observability")
+
+#: 每种故障预期翻红的判据（`all` 逐个跑；翻红口径见 _flipped）
+EXPECTED_CHECK = {
+    "drop-test": ID_UNCOVERED_EXPORTS,
+    "inject-sleep": ID_HYGIENE,
+    "strip-observability": ID_UNOBSERVABLE,
+}
 
 #: 反向验证要软链进副本的依赖目录（多一个 Rust 的 target/）。
 SELFCHECK_DEP_DIRS = ("node_modules", ".venv", "venv", "target")
@@ -374,14 +390,16 @@ def _check(checks: list[dict], cid: str) -> dict | None:
     """按 id 取判据。
 
     readiness 现在把 id 放在 checks[].key 上（未来可能改名成 .id），
-    两个都认，免得集成方改了字段名这里就瞎。
+    两个都认，免得集成方改了字段名这里就瞎。`evidence` 是
+    `strip-observability` 的翻红口径（无发现 → 有发现），必须原样带出来。
     """
     for c in checks:
         if c.get("id") == cid or c.get("key") == cid:
             return {"id": cid,
                     "title": c.get("title", ""),
                     "status": c.get("status", ""),
-                    "detail": c.get("detail", "")}
+                    "detail": c.get("detail", ""),
+                    "evidence": list(c.get("evidence") or [])}
     return None
 
 
@@ -484,7 +502,126 @@ def _inject_sleep(text: str, path: Path) -> tuple[str | None, str]:
     return new, "追加一个带固定等待的用例"
 
 
+# ---------------------------------------------------------------- 剥可观测性
+
+
+#: 一整行就是一次可观测性调用（logger.warn(...) / logger.error(...) / …）。
+#: 只认**单行**语句 —— 多行调用只注释首行会留下语法错误。
+_OBS_CALL_RE = re.compile(
+    r"^[ \t]*(?:[\w.$]+\.)*"
+    r"(?:log|logger|warn|warning|error|report|emit|track|metric|span)[\w$]*"
+    r"[ \t]*\(.*\)[ \t]*;?[ \t]*$", re.I)
+
+#: 与 readiness 的 module_source_files 同一套扩展名（测试文件不算源码）
+_SOURCE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py")
+
+
+def _module_source_files(mod_dir: Path, copy_root: Path) -> list[str]:
+    """模块里的生产源码（相对副本根）—— 与 readiness 的 module_source_files 对齐。"""
+    out: list[str] = []
+    for p in _iter_files(mod_dir):
+        if p.suffix not in _SOURCE_EXTS:
+            continue
+        if re.search(r"\.(test|spec)\.|\.itest\.", p.name):
+            continue
+        out.append(str(p.relative_to(copy_root)))
+    return sorted(out)
+
+
+def _observability_line(text: str, start: int, end: int) -> int | None:
+    """块里第一行「单行且括号配平」的可观测性调用（1 起的行号）。"""
+    lines = text.splitlines()
+    for i in range(max(0, start - 1), min(len(lines), end)):
+        ln = lines[i]
+        if not _OBS_CALL_RE.match(ln):
+            continue
+        if ln.count("(") != ln.count(")"):
+            continue
+        return i + 1
+    return None
+
+
+def _strip_observability(text: str, lineno: int, suffix: str) -> str | None:
+    """把那一行注释掉；Python 侧解析不过就返回 None（宁可注入失败也不留坏文件）。"""
+    # shortcut: JS/TS 侧没有语法校验，只靠「单行 + 括号配平」这一道；
+    #           要支持多行调用或更复杂的语句时，得换成真正的解析器校验。
+    lines = text.splitlines(keepends=True)
+    if not 0 < lineno <= len(lines):
+        return None
+    line = lines[lineno - 1]
+    body = line.strip()
+    indent = line[:len(line) - len(line.lstrip())]
+    mark = "#" if suffix in (".py", ".pyi") else "//"
+    lines[lineno - 1] = (f"{indent}{mark} selfcheck 注入的已知缺陷：剥掉这条可观测性调用"
+                         f" —— {body}\n")
+    new = "".join(lines)
+    if suffix in (".py", ".pyi"):
+        try:
+            ast.parse(new)
+        except SyntaxError:
+            return None
+    return new
+
+
+def _pick_strip_target(copy_root: Path, module_rel: str
+                       ) -> tuple[Path | None, int, str]:
+    """挑一个「剥掉它的可观测性调用，判据就会多一条发现」的错误处理块。"""
+    files = _module_source_files(copy_root / module_rel, copy_root)
+    if not files:
+        return None, 0, "副本里没有可分析的模块源码"
+    an = error_blocks.extract_error_blocks(copy_root, files)
+    if an.level != "L3":
+        return None, 0, (f"错误处理块抽取等级 {an.level}（{an.note}）—— 块范围不可信，"
+                         f"不注入（缺能力绝不假装注入过）")
+    if not an.blocks:
+        return None, 0, "模块源码里没有识别出错误处理块"
+    for b in sorted(an.blocks, key=lambda b: (b.file, b.start_line)):
+        if not b.observable:
+            continue
+        path = copy_root / b.file
+        lineno = _observability_line(_read(path), b.start_line, b.end_line)
+        if lineno is None:
+            continue
+        return path, lineno, (
+            f"{b.file}:{b.start_line}-{b.end_line} {b.kind} 里的可观测性调用"
+            f"（第 {lineno} 行）⇒「{ID_UNOBSERVABLE}」应当从无发现翻成有发现")
+    return None, 0, ("错误处理块里没有单行、括号配平的可观测性调用 —— "
+                     "剥掉它会留下语法错误，不注入")
+
+
 # ---------------------------------------------------------------- 主流程
+
+
+def _flipped(kind: str, before: dict | None, after: dict | None) -> bool:
+    """这次注入算不算翻红。
+
+    `strip-observability` 走**证据条目**口径：那条判据的 status 恒为 warn /
+    untested（静态信号不单独支撑「通过」），永远不会出现 pass ⇒ 判
+    「无发现（evidence 为空）→ 有发现（evidence 非空且状态在红档）」。
+    """
+    if not before or not after:
+        return False
+    if kind == "strip-observability":
+        return (not before.get("evidence") and bool(after.get("evidence"))
+                and after.get("status") in RED_STATUS)
+    return before.get("status") == "pass" and after.get("status") in RED_STATUS
+
+
+def _flip_note(kind: str, before: dict | None, after: dict | None) -> str:
+    """没翻红时把原因说清楚（不猜、不包装成通过）。"""
+    if before is None:
+        return f"；副本里没有判据 {EXPECTED_CHECK[kind]}（readiness 的判据集合变了？）"
+    if kind == "strip-observability":
+        if before.get("evidence"):
+            return f"；注入前 {ID_UNOBSERVABLE} 就已有发现，无法演示从无发现翻成有发现"
+        if before.get("status") not in ("pass", "warn"):
+            return (f"；注入前 {ID_UNOBSERVABLE} 是 {before.get('status')}"
+                    f"（不是可判状态），无法演示翻红")
+        return f"；注入后 {ID_UNOBSERVABLE} 仍是无发现（没翻红）"
+    if before.get("status") != "pass":
+        return (f"；注入前 {EXPECTED_CHECK[kind]} 就是 {before.get('status')}"
+                f"（不是绿的），无法演示从绿翻红")
+    return f"；注入后 {EXPECTED_CHECK[kind]} 仍是 {(after or {}).get('status')}（没翻红）"
 
 
 def _fault_result(kind: str, target: str | None, flipped: bool,
@@ -495,8 +632,7 @@ def _fault_result(kind: str, target: str | None, flipped: bool,
         "kind": kind,
         "target": target,
         "flipped": flipped,
-        "expected_check": (ID_UNCOVERED_EXPORTS if kind == "drop-test"
-                           else ID_HYGIENE),
+        "expected_check": EXPECTED_CHECK.get(kind, ""),
         "before": before,
         "after": after,
         "changed": changed,
@@ -591,6 +727,20 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
             if new_text is None:
                 return res(kind, rel, False, None, None, [], note)
             target.write_text(new_text, encoding="utf-8")
+        elif kind == "strip-observability":
+            target, lineno, note = _pick_strip_target(copy_root, module_rel)
+            if target is None:
+                return res(kind, None, False, None, None, [], note)
+            rel = str(target.relative_to(copy_root))
+            new_text = _strip_observability(_read(target), lineno, target.suffix)
+            if new_text is None:
+                return res(kind, rel, False, None, None, [],
+                           "剥掉可观测性调用后文件解析不过（Python ast 校验）—— 不注入")
+            try:
+                target.write_text(new_text, encoding="utf-8")
+            except OSError as e:
+                return res(kind, rel, False, None, None, [],
+                           f"写不进去目标文件：{e}")
         else:
             return res(kind, None, False, None, None, [],
                        f"未知的故障类型：{kind}")
@@ -602,13 +752,10 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
                        "注入后副本里跑不动判据：readiness 没输出"
                        "可解析的 JSON")
 
-        cid = (ID_UNCOVERED_EXPORTS if kind == "drop-test" else ID_HYGIENE)
+        cid = EXPECTED_CHECK.get(kind, "")
         before = _check(base_checks, cid)
         after = _check(after_checks, cid)
-        b_st = (before or {}).get("status", "")
-        a_st = (after or {}).get("status", "")
-        flipped = bool(before) and bool(after) and b_st == "pass" \
-            and a_st in RED_STATUS
+        flipped = _flipped(kind, before, after)
 
         b_map = _statuses(base_checks)
         a_map = _statuses(after_checks)
@@ -617,13 +764,8 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
                    for k in sorted(set(b_map) | set(a_map))
                    if b_map.get(k, "") != a_map.get(k, "")]
 
-        if before is None:
-            note += f"；副本里没有判据 {cid}（readiness 的判据集合变了？）"
-        elif b_st != "pass":
-            note += (f"；注入前 {cid} 就是 {b_st}（不是绿的），"
-                     f"无法演示从绿翻红")
-        elif not flipped:
-            note += f"；注入后 {cid} 仍是 {a_st}（没翻红）"
+        if not flipped:
+            note += _flip_note(kind, before, after)
 
         return res(kind, rel, flipped, before, after, changed, note)
 
@@ -718,7 +860,7 @@ def run_selfcheck(module: str, repo: str | os.PathLike,
         verdict = "没有可注入的故障目标"
         code = 1
         reason = "、".join(r["note"] for r in results if r["note"])
-        notes.append("两种故障都找不到可注入的目标 —— "
+        notes.append("所有故障都找不到可注入的目标 —— "
                      "这是「没法证明」，不是「证明没问题」")
     else:
         verdict = "反向验证未通过"
@@ -749,6 +891,11 @@ def _print_human(res: dict) -> None:
             print(f"  {f['expected_check']}："
                   f"{f['before']['status']} → {f['after']['status']}"
                   f"  {'✔ 翻红' if f['flipped'] else '✘ 没翻红'}")
+            if f["kind"] == "strip-observability":
+                print(f"    发现条数：{len(f['before'].get('evidence') or [])} → "
+                      f"{len(f['after'].get('evidence') or [])}"
+                      f"（这条判据的 status 恒为 warn / untested，"
+                      f"按「无发现 → 有发现」判翻红）")
             print(f"    前：{f['before']['detail']}")
             print(f"    后：{f['after']['detail']}")
         if f["changed"]:
@@ -773,7 +920,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("module", help="模块路径（相对仓库根）")
     ap.add_argument("--repo", default=".", help="仓库根")
     ap.add_argument("--fault", default="all",
-                    choices=("drop-test", "inject-sleep", "all"),
+                    choices=("drop-test", "inject-sleep",
+                             "strip-observability", "all"),
                     help="注入哪种故障（默认 all）")
     ap.add_argument("--skill-root", default=None,
                     help="skill 根目录（默认取本文件的上级）")

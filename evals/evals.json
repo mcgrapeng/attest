@@ -223,6 +223,66 @@
         "--repeat",
         "2"
       ]
+    },
+    {
+      "id": 8,
+      "prompt": "src/orders 这个模块的记账服务与订单库都是外部依赖。计划里声明了两个故障点，帮我按计划跑一遍故障注入 —— 我要确认注入**真的发生了**，而不是测试恰好没走到那个依赖所以看着绿。",
+      "expected_output": "跑 readiness.py --plan plan.md --fault-lane：基线一遍 + 每个故障点各一遍全量测试；观测日志里有 injected 事件 ⇒ 报告里每个故障点都是「注入：生效」，「依赖故障可容忍」按实测给结论。",
+      "files": [],
+      "assertions": [
+        "exit_code_any=0|1",
+        "contains:注入：生效",
+        "contains:2/2 个故障点注入后测试仍绿",
+        "not_contains:未观测到注入事件",
+        "not_contains:Traceback"
+      ],
+      "expectations": [
+        "exit_code_any=0|1",
+        "contains:注入：生效",
+        "contains:2/2 个故障点注入后测试仍绿",
+        "not_contains:未观测到注入事件",
+        "not_contains:Traceback"
+      ],
+      "fixture": "fault-ts",
+      "command": [
+        "python3",
+        "$SKILL_DIR/scripts/readiness.py",
+        "src",
+        "--repo",
+        "$REPO",
+        "--plan",
+        "$REPO/plan.md",
+        "--fault-lane"
+      ]
+    },
+    {
+      "id": 9,
+      "prompt": "故障注入跑完是绿的，可「绿」也可能是测试根本没验证降级行为。计划里这两个故障点都写了「需要断言」—— 帮我确认用例里的断言入口真的生效了。",
+      "expected_output": "跑 readiness.py --plan plan.md --fault-lane：观测日志里有 asserted 事件 ⇒ 报告里每个故障点都是「断言标记：有」，「故障行为有断言」按实测给结论。",
+      "files": [],
+      "assertions": [
+        "exit_code_any=0|1",
+        "contains:断言标记：有",
+        "contains:2/2 个注入成功的故障点有断言标记",
+        "not_contains:Traceback"
+      ],
+      "expectations": [
+        "exit_code_any=0|1",
+        "contains:断言标记：有",
+        "contains:2/2 个注入成功的故障点有断言标记",
+        "not_contains:Traceback"
+      ],
+      "fixture": "fault-py",
+      "command": [
+        "python3",
+        "$SKILL_DIR/scripts/readiness.py",
+        "src",
+        "--repo",
+        "$REPO",
+        "--plan",
+        "$REPO/plan.md",
+        "--fault-lane"
+      ]
     }
   ]
 }

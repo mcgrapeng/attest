@@ -34,6 +34,8 @@ declare -a SUMMARY=()
 
 have_node() { command -v node >/dev/null 2>&1; }
 
+have_pytest() { command -v pytest >/dev/null 2>&1; }
+
 have_pytest_cov() {
   command -v pytest >/dev/null 2>&1 || return 1
   # 不要写成 `pytest --help | grep -q`：grep -q 找到就提前退出 ⇒ pytest 收到
@@ -271,8 +273,41 @@ check defect-mixed-subject src 1 have_ts_backend --plan plan.md <<'EOF'
 -机器推导出、计划里没有
 EOF
 
-# ---------------------------------------------------------------- 汇总
+# --- 健壮性维度 fixture（故障注入） ---
+#
+# 两个样例各带一份含「故障策略」节的计划：模块里有一个可注入的 HTTP 调用与一个
+# 可注入的数据库连接，测试在依赖正常与依赖故障两种状态下都绿。
+# 必须跑 --fault-lane（基线一遍 + 每个故障点各一遍）—— 不跑时三条实测判据一律判
+# 未实测，样例就白建了。退出码 1：唯一阻塞项是「计划里没有不变式」，这两个样例
+# 只演示健壮性维度。
 
+check fault-ts src 1 have_node --plan plan.md --fault-lane <<'EOF'
++错误路径从未被测试触达
++错误处理缺可观测性
++依赖故障可容忍
++故障行为有断言
++故障后无半成品状态
++注入：生效
++断言标记：有
++2/2 个故障点注入后测试仍绿
++2/2 个注入成功的故障点有断言标记
+-未观测到注入事件
+EOF
+
+check fault-py src 1 have_pytest --plan plan.md --fault-lane <<'EOF'
++错误路径从未被测试触达
++错误处理缺可观测性
++依赖故障可容忍
++故障行为有断言
++故障后无半成品状态
++注入：生效
++断言标记：有
++2/2 个故障点注入后测试仍绿
++2/2 个注入成功的故障点有断言标记
+-未观测到注入事件
+EOF
+
+# ---------------------------------------------------------------- 汇总
 printf '\n================ 汇总 ================\n'
 for line in "${SUMMARY[@]}"; do printf '%s\n' "$line"; done
 printf '\n共 %s 个 fixture：命中 %s / 不符 %s / 未判定 %s\n' \

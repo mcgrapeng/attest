@@ -1219,6 +1219,26 @@ def _fault_lane_env(ws: Path, extra: dict[str, str] | None = None
     return env
 
 
+def _kill_proc_group(proc, posix: bool) -> None:
+    """杀掉被测命令的**整个进程组**（`/bin/sh` + node / vitest / pytest）。
+
+    车道用 `start_new_session=True` 把命令移出了 readiness 自己的进程组 —— 所以
+    **超时和中止**（终端 Ctrl-C 的 SIGINT 只发给前台进程组）都必须自己收掉整组，
+    否则注入过的测试套件会留在后台跑，占着端口与日志文件。
+    """
+    if posix:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _run_aggregate(ws: Path, cmd: str, extra: list[str],
                    env: dict[str, str], timeout: int) -> tuple[int, str]:
     """整条聚合命令跑一遍 ⇒ (退出码, 输出)。
@@ -1226,37 +1246,50 @@ def _run_aggregate(ws: Path, cmd: str, extra: list[str],
     复合脚本（`xo && node --test`）整条交给 shell —— 故障车道要的就是"整条跑"，
     拆开挑一段跑等于换了一条命令。
 
-    **超时必须杀整个进程组**：只杀 `/bin/sh` 会把 node / vitest / pytest 留成孤儿 ——
-    这条车道本来就会造出「客户端没有超时」这种典型挂起，每个超时的故障点都可能留下
-    一整套注入过的测试套件在后台跑，占着日志文件与 fixture 的端口，后续故障点会被干扰。
+    **超时与中止都必须杀整个进程组**：只杀 `/bin/sh` 会把 node / vitest / pytest 留成
+    孤儿 —— 这条车道本来就会造出「客户端没有超时」这种典型挂起，每个超时的故障点都可能
+    留下一整套注入过的测试套件在后台跑，占着日志文件与 fixture 的端口，后续故障点会被
+    干扰。`start_new_session=True` 之后连 Ctrl-C 都杀不到它们（SIGINT 只发给前台进程组），
+    所以 `finally` 里无条件收一次。
     """
     import shlex
-    import signal
     posix = os.name == "posix"
     full = cmd + "".join(" " + shlex.quote(a) for a in extra)
+    proc = None
     try:
-        proc = subprocess.Popen(["/bin/sh", "-c", full], cwd=ws,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", env=env,
-                                start_new_session=posix)
-    except FileNotFoundError as e:
-        return 127, f"聚合测试命令跑不起来（{e.filename}）"
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if posix:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)     # 整组：sh + node/vitest/pytest
-            except OSError:
-                proc.kill()
-        else:
-            proc.kill()
         try:
-            out, _ = proc.communicate(timeout=10)       # 收尸，顺带捞回已产出的输出
-        except Exception:
-            out = ""
-        return 124, f"聚合测试命令超时（{timeout}s）"
-    return proc.returncode, out or ""
+            proc = subprocess.Popen(["/bin/sh", "-c", full], cwd=ws,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", env=env,
+                                    start_new_session=posix)
+        except FileNotFoundError as e:
+            return 127, f"聚合测试命令跑不起来（{e.filename}）"
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc, posix)
+            try:
+                out, _ = proc.communicate(timeout=10)   # 收尸，顺带捞回已产出的输出
+            except Exception:
+                out = ""
+            return 124, f"聚合测试命令超时（{timeout}s）"
+        return proc.returncode, out or ""
+    finally:
+        # 中止路径（Ctrl-C 的 KeyboardInterrupt）走这里 —— 连「Popen 刚返回、还没进
+        # communicate」那个窗口也算：进程还在跑就整组杀掉，异常照旧往上抛（finally 不吞）。
+        if proc is not None:
+            if proc.poll() is None:
+                _kill_proc_group(proc, posix)
+            try:
+                proc.wait(timeout=5)      # 收尸：不收的话它会一直是本进程的僵尸
+            except Exception:
+                pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
 
 
 def _fault_error_key(msg: str) -> tuple[str, str] | None:

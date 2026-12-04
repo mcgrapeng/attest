@@ -26,8 +26,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -75,16 +77,55 @@ test('host NODE_OPTIONS is preserved', () => {
 });
 """
 
-#: 宿主的聚合命令：起一个**孙**子进程（写 pid 文件后一直挂着），自己也挂着。
-#: 只杀 `/bin/sh` 的话孙子进程会活下来 —— 车道超时必须杀整个进程组。
+#: 宿主的聚合命令：自己与**孙**子进程都把 pid 追加进 `$TMPDIR/orphan.pids`，然后一直挂着。
+#: 只杀 `/bin/sh` 的话它们会活下来 —— 车道超时与中止都必须杀整个进程组。
 ORPHAN_SPAWNER = """\
 const { spawn } = require('child_process');
-
+const fs = require('fs');
+const file = process.env.TMPDIR + '/orphan.pids';
+fs.appendFileSync(file, String(process.pid) + '\\n');
 spawn(process.execPath, ['-e',
-  'require("fs").writeFileSync(process.env.TMPDIR + "/orphan.pid", String(process.pid));'
+  'require("fs").appendFileSync(process.env.TMPDIR + "/orphan.pids", String(process.pid) + "\\\\n");'
   + ' setInterval(() => {}, 1000);'], { stdio: 'ignore' });
 setInterval(() => {}, 1000);
 """
+
+
+def _pids_in(path: Path) -> list[int]:
+    if not path.is_file():
+        return []
+    return [int(ln) for ln in path.read_text(encoding="utf-8").splitlines()
+            if ln.strip().isdigit()]
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_dead(pids: list[int], seconds: float = 3.0) -> list[int]:
+    """等被杀掉的进程收尸；返回仍然活着的 pid。"""
+    deadline = time.monotonic() + seconds
+    alive = list(pids)
+    while alive and time.monotonic() < deadline:
+        alive = [p for p in alive if _alive(p)]
+        if alive:
+            time.sleep(0.05)
+    return alive
+
+
+def _kill_pids(pids: list[int]) -> None:
+    """teardown：断言失败时别把挂着 setInterval 的 node 进程留在后台。"""
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 #: Python 侧 fixture：`http.client` 打本地 server（补丁拦 `putrequest`）。
 PY_TEST = """\
@@ -372,10 +413,10 @@ def test_residual_sql() -> None:
 def test_python_lane_never_reports_false_green() -> None:
     """Python 侧：补丁以 `sitecustomize.py` 前置进 `PYTHONPATH`。
 
-    本机 Homebrew python 自带一个 `sitecustomize.py`（它负责把
-    `/opt/homebrew/lib/python3.x/site-packages` 加进 sys.path）—— 前置的补丁会盖掉它，
-    于是 pytest 起不来、一次请求都没发。**这种环境下车道必须如实说「未观测到注入
-    事件」，绝不能当作「没故障所以绿」**（实测复现，见 task-7-report）。
+    补丁会**链式加载**宿主自己的 `sitecustomize.py`（R26）—— Homebrew python 靠它把
+    site-packages 加进 `sys.path`，不补这一条的话 pytest 根本起不来、一次请求都发不出。
+    所以这里钉的是不变式：**要么注入生效且测试变红，要么如实说「未观测到注入事件」**，
+    绝不能把「没观测到注入」当成「没故障所以绿」。
     """
     print("\n#10 Python 车道：注入生效，或如实说未观测到注入事件（不许假绿）")
     if not shutil.which("pytest"):
@@ -467,35 +508,79 @@ def test_timeout_kills_whole_process_group() -> None:
     """超时要杀整个进程组：只杀 `/bin/sh` 会把 node/vitest/pytest 留成孤儿。"""
     print("\n#12 超时杀整个进程组（不留注入过的测试套件在后台跑）")
     marker_dir = mkdtemp("attest-fault-orphan-")
-    pid_file = marker_dir / "orphan.pid"
+    pid_file = marker_dir / "orphan.pids"
     root = make_repo(script="node orphan.js")
     (root / "orphan.js").write_text(ORPHAN_SPAWNER, encoding="utf-8")
     old_tmp = os.environ.get("TMPDIR")
     os.environ["TMPDIR"] = str(marker_dir)
+    survivors: list[int] = []
     try:
         res = R.run_fault_lane(module_of(root), root, [spec()], timeout=3)
+        expect(res.baseline_green is False and "124" in res.baseline_detail,
+               f"基线超时（{res.baseline_detail[:80]}）")
+        pids = _pids_in(pid_file)
+        expect(bool(pids), "孤儿进程确实起来了（pid 文件在）")
+        survivors = _wait_dead(pids)
+        expect(not survivors, f"超时时整个进程组都被杀了（仍然活着：{survivors}）")
     finally:
         if old_tmp is None:
             os.environ.pop("TMPDIR", None)
         else:
             os.environ["TMPDIR"] = old_tmp
-    expect(res.baseline_green is False and "124" in res.baseline_detail,
-           f"基线超时（{res.baseline_detail[:80]}）")
-    expect(pid_file.is_file(), "孤儿子进程确实起来了（pid 文件在）")
-    if not pid_file.is_file():
-        return
-    pid = int(pid_file.read_text(encoding="utf-8").strip())
-    alive = True
-    for _ in range(60):                      # 最多等 3 秒：被 SIGKILL 的进程要时间收尸
+        _kill_pids(survivors or _pids_in(pid_file))    # 断言失败时别留孤儿
+
+
+def test_abort_path_kills_whole_process_group() -> None:
+    """Ctrl-C 也不能留孤儿：SIGINT 只发给前台进程组，`start_new_session` 之后杀不到子进程。"""
+    print("\n#14 中止路径（Ctrl-C）也杀整个进程组")
+    marker_dir = mkdtemp("attest-fault-abort-")
+    pid_file = marker_dir / "orphan.pids"
+    root = make_repo(script="node orphan.js")
+    (root / "orphan.js").write_text(ORPHAN_SPAWNER, encoding="utf-8")
+    old_tmp = os.environ.get("TMPDIR")
+    os.environ["TMPDIR"] = str(marker_dir)
+    env = R._fault_lane_env(root)          # 必须在设完 TMPDIR 之后再组环境
+    stop = threading.Event()
+
+    def _ctrl_c() -> None:
+        """等孤儿把 pid 写出来再给自己发 SIGINT —— 模拟「跑着跑着按 Ctrl-C」。"""
+        for _ in range(400):
+            if stop.is_set():
+                return
+            if _pids_in(pid_file):
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+            time.sleep(0.05)
+
+    th = threading.Thread(target=_ctrl_c, daemon=True)
+    th.start()
+    interrupted = False
+    survivors: list[int] = []
+    # 父进程（非交互 shell / 后台任务）常把 SIGINT 设成忽略，Python 就不装默认处理器
+    # ⇒ 显式装回来，否则这条用例在本机根本走不到中止路径。
+    old_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            alive = False
-            break
-        except PermissionError:
-            break
-        time.sleep(0.05)
-    expect(not alive, f"超时时整个进程组都被杀了（pid {pid} 仍然活着）")
+            R._run_aggregate(root, "node orphan.js", [], env, timeout=10)
+        except KeyboardInterrupt:
+            interrupted = True
+        pids = _pids_in(pid_file)
+        survivors = _wait_dead(pids)
+        if not interrupted:
+            print("  跳过（本进程把 SIGINT 忽略了，中止路径没走到）")
+            return
+        expect(bool(pids), "孤儿进程确实起来了（pid 文件在）")
+        expect(not survivors, f"中止路径也杀整个进程组（仍然活着：{survivors}）")
+    finally:
+        stop.set()
+        th.join(timeout=5)
+        signal.signal(signal.SIGINT, old_handler)
+        if old_tmp is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = old_tmp
+        _kill_pids(survivors or _pids_in(pid_file))    # 断言失败时别留孤儿
 
 
 def test_node_options_is_appended_not_overwritten() -> None:
@@ -542,7 +627,8 @@ def main() -> int:
                test_python_lane_never_reports_false_green,
                test_rows_are_per_table_not_summed,
                test_timeout_kills_whole_process_group,
-               test_node_options_is_appended_not_overwritten):
+               test_node_options_is_appended_not_overwritten,
+               test_abort_path_kills_whole_process_group):
         fn()
     print()
     for d in TMPDIRS:

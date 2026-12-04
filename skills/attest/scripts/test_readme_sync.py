@@ -91,8 +91,18 @@ _WRITE_FUNCS = {
 #: 调用是那条约束的**实现本身**，不是「往用户仓库写东西」。
 #:
 #: 豁免必须写在这里而不是靠「名字不在名单里」的漏网：`copyfile` / `TemporaryDirectory`
-#: 都不在 `_WRITE_METHODS` / `_WRITE_FUNCS` 里，闸门会**看不见**它们 ⇒ 绿色不再意味着
-#: 它声称的东西。列出来之后，闸门的绿色 = 「除这两个临时目录调用外没有写盘」。
+#: 都不在 `_WRITE_METHODS` / `_WRITE_FUNCS` 里，闸门会**看不见**它们。
+#:
+#: **这个闸门能证明什么、不能证明什么**（别把注释写成它不提供的保证 —— 那正是这条
+#: Important 的成因）：
+#: - 能证明：`readiness.py` 里没有命中 `_WRITE_METHODS` / `_WRITE_FUNCS` 的写盘调用，
+#:   且被豁免的调用只有这两个名字。
+#: - **不能**证明：豁免的目标一定在临时目录里；也**不能**证明「新增任何未列名的写盘
+#:   调用都会红」—— `shutil.copyfileobj`、`Path.open("w")`、临时目录之外的第二个
+#:   `shutil.copyfile` 照样绿（它们既不在名单里也不在豁免名单里）。真正会红的是
+#:   **删掉**这两个调用之一，或新增一个命中 `_WRITE_METHODS` / `_WRITE_FUNCS` 的调用。
+#:   「目标在临时目录」这条保证来自 `test_fault_lane.py` 的用例 #8（跑完目标仓库文件
+#:   集合不变），不来自这个静态闸门。
 _TEMP_ONLY = frozenset({"tempfile.TemporaryDirectory", "shutil.copyfile"})
 
 
@@ -126,8 +136,9 @@ def _write_hits(node) -> list[str]:
 def _temp_only_hits(node) -> list[str]:
     """被 `_TEMP_ONLY` 显式豁免的调用点（`["shutil.copyfile()@519", …]`）。
 
-    豁免必须**看得见**：闸门放过它们，但把它们列出来钉住 —— 有人新增一个临时目录
-    写盘调用时这里会红，而不是悄悄多一条看不见的写盘路径。
+    豁免的**名单**在这里看得见（不再靠「名字不在名单里」的漏网）。它能钉住的是
+    「被豁免的调用只有这两个名字」—— 少一个或换成别的名字会红；它**不能**钉住
+    「新增任何未列名的写盘调用」（那些调用既不在写盘名单里也不在豁免名单里，照样绿）。
     """
     out: list[str] = []
     for n in ast.walk(node):
@@ -475,8 +486,10 @@ def main() -> int:
                f"代码 {sorted(writers)}）")
     # readiness.py 的「不改你的仓库」是**静态**成立的，不是「跑一次没发现」。
     # 故障车道要在临时目录里暂存补丁 ⇒ 那两个调用（`tempfile.TemporaryDirectory` /
-    # `shutil.copyfile`）显式豁免，并且**列出来钉住**：闸门的绿色 = 「除这两个临时目录
-    # 调用外没有写盘」，新增任何别的写盘调用（哪怕同样不在名单里）都会在这里变红。
+    # `shutil.copyfile`）显式豁免。闸门比原来**更明确**（豁免的名单看得见），但不比原来
+    # 更严：它证明的是「除这两个显式豁免外没有命中写盘名单的调用」，证明不了「豁免的
+    # 目标一定在临时目录」，也证明不了「新增任何未列名的写盘调用都会红」——
+    # 后者靠 `test_fault_lane.py` 的用例 #8（跑完目标仓库文件集合不变）。
     ready_tree = ast.parse(
         (SKILL_DIR / "scripts" / "readiness.py").read_text(encoding="utf-8"))
     ready_hits = _write_hits(ready_tree)

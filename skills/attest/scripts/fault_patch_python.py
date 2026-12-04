@@ -17,6 +17,9 @@
    返回，绝不把异常冒给宿主（`sitecustomize` 抛异常会让解释器打出看不懂的警告）。
    规格解析失败时写 `error` 并立即 return（不拦任何东西）。拦截器内部出错时写
    `error` 后退回原始函数。
+   **唯一的例外是链式加载的宿主 `sitecustomize`**：它自己的异常原样冒给 Python 的
+   `site.execsitecustomize()`（见 `_chain_host_sitecustomize`）—— 吞掉它才是改变
+   宿主行为。
 3. **拦不到就如实记 `unsupported`**，绝不静默不注入 —— 静默不注入会被下游判成
    「没故障所以绿」。但**同一个故障点不能同时进 `injected` 与 `unsupported`**：
    有可用注入路径时（http.client 那条路永远在）不记 `unsupported`，否则下游会把
@@ -29,6 +32,12 @@
 零第三方依赖：只用 Python 标准库；`http.client` / `pathlib` / `socket` / `json` /
 `traceback` / `fcntl` / `importlib` 全部**惰性导入**，基线跑（没有规格）时补丁对解释器启动的
 负担只有 `builtins` / `errno` / `os` / `sys` / `threading`。
+
+**补丁不得改变未被注入路径的行为**：Python 只导入**第一个**找到的 `sitecustomize`，
+补丁前置在 `PYTHONPATH` 上会盖掉宿主自己的那个（Homebrew python 靠它把
+site-packages 加进 `sys.path`）⇒ 装完拦截器之后必须链式加载 `sys.path` 上除自己
+以外的下一个 `sitecustomize.py`，否则补丁在**没有任何故障注入**的情况下就废掉了
+宿主的导入环境。
 
 `after` 的语义：第 `after + 1` 次匹配**起**注入（after=0 ⇒ 第一次就注入）。
 注入是持续性的：故障一旦生效，后续每次匹配都继续注入 —— 只注入一次的话，
@@ -44,6 +53,9 @@ ENV_SPEC = "ATTEST_FAULT_SPEC"
 ENV_LOG = "ATTEST_FAULT_LOG"
 
 PATCH_PATH = os.path.abspath(__file__)
+#: 同一个文件的 realpath —— sys.path 上可能有软链 / macOS 的 /var → /private/var，
+#: 只比 abspath 会把「自己」认成「宿主」。
+PATCH_REAL = os.path.realpath(__file__)
 
 HTTP_MODES = ("timeout", "status_500", "reset")
 FILE_MODES = ("write_failed",)
@@ -640,6 +652,42 @@ def _main() -> None:
         _log_unsupported(f, "补丁不认识 " + key)
 
 
+def _chain_host_sitecustomize() -> None:
+    """链式加载 `sys.path` 上除自己以外的下一个 `sitecustomize.py`。
+
+    Python 只导入**第一个**找到的 `sitecustomize` —— 补丁前置在 `PYTHONPATH` 上会
+    盖掉宿主自己的那个（Homebrew python 靠它把 site-packages 加进 `sys.path`），
+    那样补丁在**没有任何故障注入**的情况下就改掉了宿主的导入环境（实测：pytest
+    起不来、零事件）。这里在装完拦截器之后把下一个补上。
+
+    **宿主 sitecustomize 自己抛的异常原样抛出**（不吞、不改写、不记成补丁的
+    `error` 事件）：Python 的 `site.execsitecustomize()` 会接住它，打出与没有补丁时
+    逐字相同的 `Error in sitecustomize; set PYTHONVERBOSE for traceback:` 并继续
+    启动 —— 吞掉它、或者把它改写成补丁自己的 error 事件，才是改变宿主行为。
+    因此这里只有「找文件 / 造 spec」这些**我们自己的**步骤被接住。
+    """
+    try:
+        import importlib.util
+    except Exception:
+        return
+    mine = (PATCH_PATH, PATCH_REAL)
+    for entry in list(sys.path):
+        try:
+            cand = os.path.join(entry or os.curdir, "sitecustomize.py")
+            if not os.path.isfile(cand):
+                continue
+            if os.path.abspath(cand) in mine or os.path.realpath(cand) in mine:
+                continue
+            spec = importlib.util.spec_from_file_location("sitecustomize", cand)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+        except Exception:
+            continue
+        spec.loader.exec_module(module)      # 宿主代码的异常原样冒出去
+        return
+
+
 try:
     _main()
 except Exception as e:  # noqa: BLE001 —— sitecustomize 绝不能把异常冒给宿主
@@ -647,3 +695,7 @@ except Exception as e:  # noqa: BLE001 —— sitecustomize 绝不能把异常�
         _log_error("补丁加载异常：%r" % (e,))
     except Exception:
         pass
+
+# 链式加载宿主自己的 sitecustomize —— 故意放在补丁的兜底 try **之外**：
+# 宿主代码的异常必须原样冒给 Python 的 site.execsitecustomize()（见函数文档）。
+_chain_host_sitecustomize()

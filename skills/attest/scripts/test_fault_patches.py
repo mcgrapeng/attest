@@ -679,8 +679,35 @@ Cursor = sqlite3.Cursor
 OperationalError = RuntimeError
 """
 
-#: 目标仓库自己的 sitecustomize.py —— 补丁目录必须排在它前面。
-REPO_SITECUSTOMIZE = "import sys\nsys.stderr.write('REPO-SITECUSTOMIZE\\n')\n"
+#: 宿主自己的 sitecustomize.py —— 往 sys.path 里加一个标记目录，并写一个环境变量标记。
+HOST_SITECUSTOMIZE = """\
+import os
+import sys
+sys.path.append({marker_dir!r})
+os.environ["ATTEST_HOST_SC_RAN"] = "1"
+"""
+
+#: 宿主 sitecustomize 自己抛异常 —— 补丁不许吞掉它，也不许把它记成补丁的 error 事件。
+HOST_SITECUSTOMIZE_RAISES = "raise ValueError('attest: 宿主 sitecustomize 自己抛的')\n"
+
+HOST_MARKER_MODULE = 'VALUE = "host-marker-ok"\n'
+
+#: 宿主脚本：import 标记模块（只有宿主 sitecustomize 跑过才 import 得到）+ 发一次请求。
+PY_SCRIPT_HOST_MARKER = """
+import http.client
+import os
+import sys
+import host_marker
+print("HOST-MARKER:%s" % host_marker.VALUE)
+print("HOST-SC-ENV:%s" % os.environ.get("ATTEST_HOST_SC_RAN", ""))
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=2)
+try:
+    conn.request("GET", "/")
+    print("STATUS:%s" % conn.getresponse().status)
+except Exception as e:
+    print("ERR:%s" % type(e).__name__)
+    sys.exit(3)
+"""
 
 
 # ---------------------------------------------------------------- 用例
@@ -1452,32 +1479,65 @@ def test_python_patch_asserted_entry() -> None:
            f"by 是第一个非补丁文件（实际 {by!r}）")
 
 
-def test_python_patch_sitecustomize_precedence() -> None:
-    print("\n加载顺序：补丁目录排在 PYTHONPATH 最前面 ⇒ 目标仓库的 sitecustomize 盖不掉它")
-    root = mkdtemp("attest-repo-sitecustomize-")
-    (root / "sitecustomize.py").write_text(REPO_SITECUSTOMIZE, encoding="utf-8")
-    log = STATE / "py-precedence.jsonl"
-    script = write_script("py-probe-precedence.py", PY_SCRIPT_PROBE_ENTRY)
-    victim = STATE / "py-precedence-victim.txt"
+def test_python_patch_chains_host_sitecustomize(server_port: int) -> None:
+    print("\n链式加载：宿主自己的 sitecustomize 必须被执行（补丁不得改变未被注入路径的行为）")
+    host = mkdtemp("attest-host-sitecustomize-")
+    marker_dir = mkdtemp("attest-host-marker-")
+    (marker_dir / "host_marker.py").write_text(HOST_MARKER_MODULE, encoding="utf-8")
+    (host / "sitecustomize.py").write_text(
+        HOST_SITECUSTOMIZE.format(marker_dir=str(marker_dir)), encoding="utf-8")
+    log = STATE / "py-chain.jsonl"
+    script = write_script("py-host-marker.py", PY_SCRIPT_HOST_MARKER)
     # 规格里放一个补丁不认识的 kind:mode ⇒ 补丁**必然**写一条 unsupported 事件；
-    # 再配一个 file 故障 ⇒ 证明拦截器也装上了。断言不再是「空集 == 空集」。
+    # 再配一个 http 故障 ⇒ 证明拦截器装上了、注入照旧生效。
     spec = dump_spec([
         FaultSpec(id="FX", kind="smtp", mode="boom", target="mail.internal"),
-        FaultSpec(id="F24", kind="file", mode="write_failed", target=str(STATE) + "/"),
+        FaultSpec(id="F25", kind="http", mode="status_500", target="127.0.0.1"),
     ])
-    proc, _ = run_python(script, spec=spec, log=log, args=(str(victim),),
-                         extra_path=(root,))
+    proc, _ = run_python(script, spec=spec, log=log, args=(str(server_port),),
+                         extra_path=(host,))
     parsed = parse_log(log)
-    expect("REPO-SITECUSTOMIZE" not in proc.stderr,
-           f"目标仓库的 sitecustomize 没被加载（实际 {proc.stderr.strip()[:160]!r}）")
-    expect("ENTRY:function" in proc.stdout,
-           f"补丁的断言入口在（{proc.stdout.strip()!r}）")
-    expect("ERR:OSError:5" in proc.stdout,
-           f"补丁的拦截器装上了（{proc.stdout.strip()!r}）")
+    expect("HOST-MARKER:host-marker-ok" in proc.stdout,
+           f"宿主的 sitecustomize 被执行了（它加进 sys.path 的标记模块 import 得到；"
+           f"实际 {proc.stdout.strip()[:200]!r}）")
+    expect("HOST-SC-ENV:1" in proc.stdout, "宿主 sitecustomize 写的环境变量标记也在")
+    expect("STATUS:500" in proc.stdout,
+           f"注入照旧生效（{proc.stdout.strip()[:160]!r}）")
+    expect(parsed.injected == {"F25"}, f"injected == {{F25}}（实际 {parsed.injected}）")
     expect(parsed.unsupported.get("FX", "").endswith("smtp:boom"),
            f"补丁的事件照旧落盘（实际 {parsed.unsupported}）")
-    expect(parsed.injected == {"F24"}, f"injected == {{F24}}（实际 {parsed.injected}）")
     expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+    print("\n宿主没有 sitecustomize：找不到就什么都不做，不许因此抛错")
+    empty = mkdtemp("attest-no-host-sitecustomize-")
+    log2 = STATE / "py-chain-none.jsonl"
+    script2 = write_script("py-chain-none.py", PY_SCRIPT_HTTP)
+    proc2, _ = run_python(script2, spec=spec_of("F26", "http", "status_500", "127.0.0.1"),
+                          log=log2, args=(str(server_port),), extra_path=(empty,))
+    parsed2 = parse_log(log2)
+    expect("STATUS:500" in proc2.stdout,
+           f"注入照旧生效（{proc2.stdout.strip()[:160]!r}）")
+    expect(parsed2.injected == {"F26"}, f"injected == {{F26}}（实际 {parsed2.injected}）")
+    expect(not parsed2.errors,
+           f"找不到宿主 sitecustomize 不该报 error（实际 {parsed2.errors}）")
+    expect("Error in sitecustomize" not in proc2.stderr,
+           f"stderr 里没有 sitecustomize 报错（实际 {proc2.stderr.strip()[:160]!r}）")
+
+    print("\n宿主 sitecustomize 自己抛异常：原样冒给 Python（宿主看到的 stderr 与没有补丁时一致）")
+    raiser = mkdtemp("attest-host-sitecustomize-raises-")
+    (raiser / "sitecustomize.py").write_text(HOST_SITECUSTOMIZE_RAISES,
+                                             encoding="utf-8")
+    log3 = STATE / "py-chain-raises.jsonl"
+    proc3, _ = run_python(write_script("py-host-raises.py", PY_SCRIPT_OK),
+                          spec=spec_of("F27", "http", "status_500", "127.0.0.1"),
+                          log=log3, extra_path=(raiser,))
+    parsed3 = parse_log(log3)
+    expect("Error in sitecustomize" in proc3.stderr and "ValueError" in proc3.stderr,
+           f"宿主看到的是 Python 自己的 sitecustomize 报错（实际 {proc3.stderr.strip()[:200]!r}）")
+    expect("OK" in proc3.stdout, f"宿主照常跑完（{proc3.stdout.strip()[:120]!r}）")
+    expect(proc3.returncode == 0, f"退出码正常（实际 {proc3.returncode}）")
+    expect(not parsed3.errors,
+           f"宿主的异常不许记成补丁的 error 事件（实际 {parsed3.errors}）")
 
 
 def test_python_patch_does_not_write_target_repo() -> None:
@@ -1538,7 +1598,7 @@ def main() -> int:
         test_python_patch_log_write_failure_is_visible(port)
         test_python_patch_baseline_is_silent(port)
         test_python_patch_asserted_entry()
-        test_python_patch_sitecustomize_precedence()
+        test_python_patch_chains_host_sitecustomize(port)
         test_patch_does_not_write_target_repo()
         test_python_patch_does_not_write_target_repo()
     finally:

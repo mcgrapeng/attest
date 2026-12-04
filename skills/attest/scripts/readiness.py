@@ -1148,8 +1148,8 @@ class FaultRun:
     unsupported_reason: str
     error_message: str
     detail: str
-    rows_before: int | None = None
-    rows_after: int | None = None
+    rows_before: dict[str, int] | None = None
+    rows_after: dict[str, int] | None = None
 
 
 @dataclass
@@ -1295,11 +1295,16 @@ def _residual_where(residual: str) -> str | None:
     return f" WHERE {col} IN ({vals})" if vals else None
 
 
-def _residual_rows(url: str, tables: dict[str, str]) -> int | None:
-    """按残留判定查行数（多张表求和）；查不了返回 `None`（不猜）。"""
+def _residual_rows(url: str, tables: dict[str, str]) -> dict[str, int] | None:
+    """按残留判定逐表查行数 ⇒ {表名: 行数}；查不了返回 `None`（不猜）。
+
+    **按表给，不求和** —— 求和是有损的：表 A 多 2 行、表 B 少 2 行时和不变，
+    `count` 残留判定会误判为通过（静默假绿）。任何一张表查不了就整体 `None`：
+    给一半的数会让人以为没漂。
+    """
     if not url or not tables or not shutil.which("psql") or not pg_env(url):
         return None
-    total = 0
+    out: dict[str, int] = {}
     for table, residual in sorted(tables.items()):
         where = _residual_where(residual or "count")
         if where is None:
@@ -1309,10 +1314,10 @@ def _residual_rows(url: str, tables: dict[str, str]) -> int | None:
         if not rows:
             return None
         try:
-            total += int(rows[0].strip())
+            out[table] = int(rows[0].strip())
         except ValueError:
             return None
-    return total
+    return out
 
 
 def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
@@ -1327,7 +1332,8 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
     `setup_error` —— 只走 `parse_fault_rows` 会把「表格中断、后面的行没解析」重新
     变成不可见。`specs` 为空时用计划编译出来的规格。
 
-    `tables`（表名 → 残留判定）给了就在基线之前与每个故障点跑完之后各查一次行数；
+    `tables`（表名 → 残留判定）给了就在基线之前与每个故障点跑完之后各查一次行数，
+    **按表给**（`{表名: 行数}`，不求和 —— 求和会把「A 多 2 行、B 少 2 行」藏掉）；
     连接串取**测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查
     schema 用的，可能是另一个库）。
     """

@@ -356,6 +356,52 @@ def test_python_lane_never_reports_false_green() -> None:
 
 
 
+def test_rows_are_per_table_not_summed() -> None:
+    """R27：注入前后行数按表给，不求和。
+
+    求和是有损的 —— 表 a 多 2 行、表 b 少 2 行时和不变，`count` 残留判定会误判为通过。
+    """
+    print("\n#11 注入前后行数按表给（不是求和 —— a 多 2 行、b 少 2 行时和不变）")
+    if not shutil.which("psql"):
+        print("  跳过（本机没装 psql）")
+        return
+    root = make_repo()
+    seq = {"a": ["3", "5"], "b": ["7", "5"]}      # 基线前 / 注入后
+    calls: list[str] = []
+
+    def fake_psql(url: str, sql: str) -> list[str]:
+        calls.append(sql)
+        for tbl, vals in seq.items():
+            if f'FROM "{tbl}"' in sql:
+                return [vals.pop(0) if vals else "0"]
+        return []
+
+    old_psql, old_url = R._psql, os.environ.get("DATABASE_URL")
+    R._psql = fake_psql
+    os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
+    try:
+        res = R.run_fault_lane(module_of(root), root, [spec()], timeout=60,
+                               tables={"a": "count", "b": "count"})
+    finally:
+        R._psql = old_psql
+        if old_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = old_url
+    if not res.runs:
+        expect(False, "应当有一个 run")
+        return
+    run = res.runs[0]
+    expect(run.rows_before == {"a": 3, "b": 7},
+           f"注入前按表给（实际 {run.rows_before}）")
+    expect(run.rows_after == {"a": 5, "b": 5},
+           f"注入后按表给（实际 {run.rows_after}）")
+    expect(sum(run.rows_before.values()) == sum(run.rows_after.values()),
+           "（两边求和相等 —— 这正是求和会藏掉的情况，按表给才看得见）")
+    expect('FROM "a"' in " ".join(calls) and 'FROM "b"' in " ".join(calls),
+           f"SQL 按表名查、表名带引号转义（实际 {calls}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -373,7 +419,8 @@ def main() -> int:
                test_plan_section_errors_block_injection,
                test_patch_never_written_into_target_repo,
                test_residual_sql,
-               test_python_lane_never_reports_false_green):
+               test_python_lane_never_reports_false_green,
+               test_rows_are_per_table_not_summed):
         fn()
     print()
     for d in TMPDIRS:

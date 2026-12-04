@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Node 注入补丁（fault_patch_node.js）的回归测试。
+"""Node（fault_patch_node.js）与 Python（fault_patch_python.py）注入补丁的回归测试。
 
 这个维度最容易出的 bug 是**静默失效**：补丁没生效、故障没注入、测试照样绿。
-所以每个用例都起**真实 node 子进程**（`NODE_OPTIONS=--require <补丁>`），并且
-一律用 `fault_inject.parse_log` 读观测日志 —— 补丁写的事件必须能被下游读出来。
+所以每个用例都起**真实子进程**（Node 用 `NODE_OPTIONS=--require <补丁>`，Python 用
+`PYTHONPATH=<含 sitecustomize.py 的临时目录>`），并且一律用 `fault_inject.parse_log`
+读观测日志 —— 补丁写的事件必须能被下游读出来。
 
 盯六件事：
 
 1. **三类故障真注入** —— http / db / file 各有命中用例，log 里有 `injected`。
 2. **target 精确匹配** —— 不匹配的目标（`billing.internal` vs `127.0.0.1`）
    不许被拦，否则会把故障打到 npm / vitest 这些宿主自己的请求上。
-3. **拦不到就记 `unsupported`** —— 目标仓库没装 `pg` 时必须如实记，不能静默
-   不注入（那会被下游判成「没故障所以绿」）。
+3. **拦不到就记 `unsupported`** —— 目标仓库没装 `pg` / 没有可用驱动时必须如实记，
+   不能静默不注入（那会被下游判成「没故障所以绿」）；但**同一个故障点不许同时进
+   `injected` 与 `unsupported`**。
 4. **fail-safe** —— 规格是坏 JSON 时宿主照常跑完，log 里有一条 `error`；
    基线跑（没有规格）补丁必须是完全静默的 no-op。
 5. **`after` 语义** —— 第 `after + 1` 次匹配起注入。
@@ -40,10 +42,12 @@ from fault_inject import (  # noqa: E402
     ENV_LOG,
     ENV_SPEC,
     NODE_PATCH_NAME,
+    PYTHON_PATCH_NAME,
     FaultSpec,
     dump_spec,
     node_patch_path,
     parse_log,
+    python_patch_path,
 )
 
 FAILURES: list[str] = []
@@ -71,6 +75,13 @@ STATE = ROOT / "state"
 REPO = ROOT / "repo"
 for _d in (SCRIPTS, STATE, REPO):
     _d.mkdir()
+
+#: Python 补丁以 `sitecustomize.py` 的形式加载：复制进临时目录，运行时排在
+#: `PYTHONPATH` **最前面**（排在后面会被目标仓库自己的 sitecustomize.py 盖掉）。
+PY_PATCH_DIR = mkdtemp("attest-py-patch-")
+# 补丁文件不在就让后面的用例自己失败（不许在 import 阶段把整套测试撞崩）。
+if python_patch_path().is_file():
+    shutil.copyfile(python_patch_path(), PY_PATCH_DIR / "sitecustomize.py")
 
 
 def write_script(name: str, text: str) -> Path:
@@ -133,6 +144,12 @@ class _Ok(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802 —— Python 侧的 after 用例要发带体的请求
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        self.do_GET()
 
     def log_message(self, *args: object) -> None:
         pass
@@ -353,6 +370,284 @@ def raw_events(log: Path) -> list[dict]:
         if isinstance(ev, dict):
             out.append(ev)
     return out
+
+
+# ---------------------------------------------------------------- Python 夹具
+
+
+def run_python(script: Path, *, spec: str | None, log: Path | None,
+               args: tuple[str, ...] = (), timeout: float = 20.0,
+               cwd: Path | None = None, extra_path: tuple[Path, ...] = ()
+               ) -> tuple[subprocess.CompletedProcess, float]:
+    env = dict(os.environ)
+    # 不继承父进程的 PYTHONPATH：机器上全局装的驱动不该混进「目标仓库没有驱动」那条用例。
+    env.pop("PYTHONPATH", None)
+    # 补丁目录必须排在最前面 —— 排在后面的话目标仓库自己的 sitecustomize.py 会盖掉它。
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(PY_PATCH_DIR), *(str(p) for p in extra_path)])
+    if spec is None:
+        env.pop(ENV_SPEC, None)
+    else:
+        env[ENV_SPEC] = spec
+    if log is None:
+        env.pop(ENV_LOG, None)
+    else:
+        env[ENV_LOG] = str(log)
+    started = time.monotonic()
+    try:
+        proc = subprocess.run([sys.executable, str(script), *args], capture_output=True,
+                              text=True, encoding="utf-8", env=env,
+                              cwd=str(cwd or REPO), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # 宿主挂住（timeout 故障把没设超时的宿主挂住）也要走断言失败，不许把异常抛出去。
+        proc = subprocess.CompletedProcess(
+            args=["python3"], returncode=-1,
+            stdout=_as_text(exc.stdout), stderr=_as_text(exc.stderr) or f"TIMEOUT after {timeout}s")
+    return proc, time.monotonic() - started
+
+
+def python_has_module(name: str) -> bool:
+    """子进程（与补丁同一个 sys.path 形状）能不能 import 到。"""
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.pop(ENV_SPEC, None)
+    env.pop(ENV_LOG, None)
+    try:
+        proc = subprocess.run([sys.executable, "-c", f"import {name}"], capture_output=True,
+                              text=True, env=env, cwd=str(REPO), timeout=20)
+    except subprocess.TimeoutExpired:
+        return False
+    return proc.returncode == 0
+
+
+PY_SCRIPT_HTTP = """
+import http.client
+import sys
+import time
+started = time.monotonic()
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=1.5)
+try:
+    conn.request("GET", "/")
+    res = conn.getresponse()
+    print("STATUS:%s" % res.status)
+    print("BODY:%s" % res.read().decode())
+except Exception as e:
+    print("ERR:%s" % type(e).__name__)
+    print("ELAPSED:%.2f" % (time.monotonic() - started))
+    sys.exit(3)
+"""
+
+PY_SCRIPT_HTTP_NO_TIMEOUT = """
+import http.client
+import sys
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]))
+conn.request("GET", "/")
+print("STATUS:%s" % conn.getresponse().status)
+"""
+
+PY_SCRIPT_HTTP_LATE = """
+import http.client
+import sys
+import time
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=1.5)
+try:
+    conn.request("GET", "/")
+    res = conn.getresponse()
+    print("STATUS:%s" % res.status)
+    print("BODY:%s" % res.read().decode())
+except Exception as e:
+    print("ERR:%s" % type(e).__name__)
+conn.close()
+time.sleep(0.6)
+print("SURVIVED")
+"""
+
+PY_SCRIPT_HTTP_CLOSED_FIRST = """
+import http.client
+import sys
+import time
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=1.5)
+conn.request("GET", "/")
+conn.close()
+time.sleep(0.6)
+print("SURVIVED")
+"""
+
+PY_SCRIPT_HTTP_POST_TWICE = """
+import http.client
+import sys
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=2)
+for i in range(2):
+    try:
+        conn.request("POST", "/", body=b"hello")
+        res = conn.getresponse()
+        res.read()
+        print("REQ%d:STATUS:%s" % (i, res.status))
+    except Exception as e:
+        print("REQ%d:ERR:%s" % (i, type(e).__name__))
+"""
+
+PY_SCRIPT_DB_CONNECT = """
+import socket
+import sys
+try:
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+    print("CONNECTED")
+    s.close()
+except Exception as e:
+    print("ERR:%s:%s" % (type(e).__name__, e.errno))
+    sys.exit(5)
+"""
+
+PY_SCRIPT_FILE_ALL = """
+import os
+import pathlib
+import sys
+p = sys.argv[1]
+try:
+    with open(p, "w") as f:
+        f.write("x")
+    print("WROTE-OPEN")
+except OSError as e:
+    print("ERR-OPEN:%s:%s" % (type(e).__name__, e.errno))
+try:
+    pathlib.Path(p + ".path").write_text("x")
+    print("WROTE-PATH")
+except OSError as e:
+    print("ERR-PATH:%s:%s" % (type(e).__name__, e.errno))
+try:
+    fd = os.open(p + ".fd", os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, b"x")
+    finally:
+        os.close(fd)
+    print("WROTE-FD")
+except OSError as e:
+    print("ERR-FD:%s:%s" % (type(e).__name__, e.errno))
+try:
+    open(p, "r")
+except FileNotFoundError:
+    print("READ-PASSED")
+except OSError as e:
+    print("ERR-READ:%s:%s" % (type(e).__name__, e.errno))
+"""
+
+PY_SCRIPT_FILE_WRITE = """
+import os
+import sys
+for p in sys.argv[1:]:
+    try:
+        with open(p, "w") as f:
+            f.write("x")
+        print("WROTE:%s" % os.path.basename(p))
+    except OSError as e:
+        print("ERR:%s:%s" % (type(e).__name__, e.errno))
+        sys.exit(6)
+"""
+
+PY_SCRIPT_REQUESTS = """
+import sys
+import requests
+try:
+    res = requests.get(sys.argv[1], timeout=1.5)
+    print("STATUS:%s" % res.status_code)
+except Exception as e:
+    print("ERR:%s" % type(e).__name__)
+    sys.exit(9)
+"""
+
+PY_SCRIPT_PSYCOPG = """
+import sys
+import psycopg2
+cur = psycopg2.Cursor(int(sys.argv[1]))
+try:
+    cur.execute("SELECT 1")
+    print("EXEC:OK")
+except Exception as e:
+    print("EXEC:ERR:%s" % type(e).__name__)
+    sys.exit(11)
+"""
+
+PY_SCRIPT_OK = "print('OK')\n"
+
+PY_SCRIPT_ASSERT = """
+import builtins
+builtins.__attest_assert_fault("F1")
+print("OK")
+"""
+
+PY_SCRIPT_BASELINE = """
+import builtins
+import http.client
+import sys
+print("ASSERT_ENTRY:%s" % type(getattr(builtins, "__attest_assert_fault", None)).__name__)
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=3)
+try:
+    conn.request("GET", "/")
+    print("STATUS:%s" % conn.getresponse().status)
+except Exception as e:
+    print("ERR:%s" % type(e).__name__)
+    sys.exit(7)
+"""
+
+#: 假 requests —— 只为在本机没装 requests 时也能测「第三方客户端那一层」。
+#: 委托链照真实 requests：Session.request → urllib3 → http.client。
+FAKE_REQUESTS = """
+import http.client
+
+
+class _Response:
+    def __init__(self, status, body):
+        self.status_code = status
+        self.content = body
+
+
+class Session:
+    def request(self, method, url, timeout=None):
+        hostport, _, path = url.split("://", 1)[1].partition("/")
+        host, _, port = hostport.partition(":")
+        conn = http.client.HTTPConnection(host, int(port or 80), timeout=timeout)
+        conn.request(method, "/" + path)
+        res = conn.getresponse()
+        body = res.read()
+        conn.close()
+        return _Response(res.status, body)
+
+
+def get(url, timeout=None):
+    return Session().request("GET", url, timeout=timeout)
+"""
+
+#: 假 psycopg2 —— 把 query_failed 的**注入**路径测到（本机没装真驱动）。
+FAKE_PSYCOPG2 = """
+class OperationalError(Exception):
+    pass
+
+
+class _Info:
+    def __init__(self, port):
+        self.port = port
+
+
+class _Connection:
+    def __init__(self, port):
+        self.info = _Info(port)
+
+
+class Cursor:
+    def __init__(self, port=5432):
+        self.connection = _Connection(port)
+
+    def execute(self, sql, params=None):
+        print("EXEC:" + str(sql))
+        return self
+"""
+
+#: 假驱动：import 就失败 —— 模拟「目标仓库没有可用驱动」。
+FAKE_DRIVER_BROKEN = "raise ImportError('attest: 模拟目标仓库没有可用驱动')\n"
+
+#: 目标仓库自己的 sitecustomize.py —— 补丁目录必须排在它前面。
+REPO_SITECUSTOMIZE = "import sys\nsys.stderr.write('REPO-SITECUSTOMIZE\\n')\n"
 
 
 # ---------------------------------------------------------------- 用例
@@ -697,12 +992,408 @@ def test_patch_does_not_write_target_repo() -> None:
            f"目标仓库目录没有新增文件（实际 {sorted(p.name for p in REPO.iterdir())}）")
 
 
+# ---------------------------------------------------------------- Python 用例
+
+
+def test_python_patch_entry() -> None:
+    print("\nPython 补丁入口：常量、python_patch_path() 与 sitecustomize 副本")
+    expect(PYTHON_PATCH_NAME == "fault_patch_python.py",
+           f"PYTHON_PATCH_NAME（实际 {PYTHON_PATCH_NAME}）")
+    p = python_patch_path()
+    expect(p.name == PYTHON_PATCH_NAME and p.is_file(),
+           f"python_patch_path() 指向真实文件（实际 {p}）")
+    expect(p.parent == HERE, "补丁与 fault_inject.py 同目录")
+    expect((PY_PATCH_DIR / "sitecustomize.py").is_file(), "sitecustomize.py 副本就位")
+
+
+def test_python_patch_http_timeout(server_port: int) -> None:
+    print("\nhttp timeout：命中 target ⇒ 宿主自己的超时是唯一出口，log 里有一条 injected")
+    log = STATE / "py-http-timeout.jsonl"
+    script = write_script("py-http-timeout.py", PY_SCRIPT_HTTP)
+    proc, elapsed = run_python(script, spec=spec_of("F1", "http", "timeout", "127.0.0.1"),
+                               log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("ERR:TimeoutError" in proc.stdout,
+           f"宿主拿到的是超时异常（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 3, f"以超时错误退出（退出码 {proc.returncode}）")
+    expect(elapsed < 3.0, f"3 秒内退出（实际 {elapsed:.2f}s）")
+    expect(parsed.injected == {"F1"}, f"injected == {{F1}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_timeout_hangs_without_host_timeout(server_port: int) -> None:
+    print("\nhttp timeout + 宿主没设超时：必须真的挂住（证明不是静默放行），injected 已落盘")
+    log = STATE / "py-http-hang.jsonl"
+    script = write_script("py-http-hang.py", PY_SCRIPT_HTTP_NO_TIMEOUT)
+    proc, elapsed = run_python(script, spec=spec_of("F21", "http", "timeout", "127.0.0.1"),
+                               log=log, args=(str(server_port),), timeout=2.5)
+    parsed = parse_log(log)
+    expect(proc.returncode == -1, f"宿主被挂住（退出码 {proc.returncode}）")
+    expect(elapsed >= 2.0, f"确实挂满了 2.5 秒（实际 {elapsed:.2f}s）")
+    expect("STATUS:" not in proc.stdout, f"没有拿到任何响应（{proc.stdout.strip()!r}）")
+    expect(parsed.injected == {"F21"}, f"injected == {{F21}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_http_status_500(server_port: int) -> None:
+    print("\nhttp status_500：命中 target ⇒ 宿主拿到 500，log 里有一条 injected")
+    log = STATE / "py-http-500.jsonl"
+    script = write_script("py-http-500.py", PY_SCRIPT_HTTP)
+    proc, _ = run_python(script, spec=spec_of("F2", "http", "status_500", "127.0.0.1"),
+                         log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout, f"拿到 500（{proc.stdout.strip()!r}）")
+    expect("BODY:attest injected fault" in proc.stdout, "响应体读得到（不是半截响应）")
+    expect(proc.returncode == 0, f"宿主没崩（退出码 {proc.returncode}）")
+    expect(parsed.injected == {"F2"}, f"injected == {{F2}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_http_reset(server_port: int) -> None:
+    print("\nhttp reset：命中 target ⇒ 请求抛 ConnectionResetError，log 里有一条 injected")
+    log = STATE / "py-http-reset.jsonl"
+    script = write_script("py-http-reset.py", PY_SCRIPT_HTTP)
+    proc, _ = run_python(script, spec=spec_of("F3", "http", "reset", "127.0.0.1"),
+                         log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("ERR:ConnectionResetError" in proc.stdout,
+           f"请求被重置（{proc.stdout.strip()!r}）")
+    expect(parsed.injected == {"F3"}, f"injected == {{F3}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_no_late_error_after_conclusion(server_port: int) -> None:
+    print("\n结论给出之后（响应已交付 / 超时已触发 / 宿主已关闭）不许再补发错误")
+    script = write_script("py-http-late.py", PY_SCRIPT_HTTP_LATE)
+
+    log = STATE / "py-late-response.jsonl"
+    proc, _ = run_python(script, spec=spec_of("F17", "http", "status_500", "127.0.0.1"),
+                         log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout and "BODY:" in proc.stdout,
+           f"响应正常交付（{proc.stdout.strip()!r}）")
+    expect("SURVIVED" in proc.stdout, "进程活过了结论之后的 0.6 秒")
+    expect(proc.returncode == 0, f"退出码正常（实际 {proc.returncode}）")
+    expect("Traceback" not in proc.stderr and "Error" not in proc.stderr,
+           f"stderr 里没有补发的错误（实际 {proc.stderr.strip()[:160]!r}）")
+    expect(parsed.injected == {"F17"}, f"injected == {{F17}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+    log2 = STATE / "py-late-timeout.jsonl"
+    proc2, _ = run_python(script, spec=spec_of("F18", "http", "timeout", "127.0.0.1"),
+                          log=log2, args=(str(server_port),))
+    parsed2 = parse_log(log2)
+    expect("ERR:TimeoutError" in proc2.stdout, f"超时只触发一次（{proc2.stdout.strip()!r}）")
+    expect("SURVIVED" in proc2.stdout, "超时之后进程照常收尾")
+    expect(proc2.returncode == 0, f"退出码正常（实际 {proc2.returncode}）")
+    expect(not parsed2.errors, f"补丁自己没报错（实际 {parsed2.errors}）")
+    expect(parsed2.injected == {"F18"}, f"injected == {{F18}}（实际 {parsed2.injected}）")
+
+    log3 = STATE / "py-late-closed.jsonl"
+    script3 = write_script("py-http-closed.py", PY_SCRIPT_HTTP_CLOSED_FIRST)
+    proc3, _ = run_python(script3, spec=spec_of("F19", "http", "status_500", "127.0.0.1"),
+                          log=log3, args=(str(server_port),))
+    parsed3 = parse_log(log3)
+    expect("STATUS:" not in proc3.stdout, "宿主先关了连接 ⇒ 没有响应")
+    expect("SURVIVED" in proc3.stdout, "进程活过了结论之后的 0.6 秒")
+    expect(proc3.returncode == 0, f"退出码正常（实际 {proc3.returncode}）")
+    expect("Traceback" not in proc3.stderr,
+           f"stderr 里没有补发的错误（实际 {proc3.stderr.strip()[:160]!r}）")
+    expect(parsed3.injected == {"F19"}, f"injected == {{F19}}（实际 {parsed3.injected}）")
+    expect(not parsed3.errors, f"补丁自己没报错（实际 {parsed3.errors}）")
+
+
+def test_python_patch_does_not_touch_non_matching_target(server_port: int) -> None:
+    print("\n精确匹配：target 是 billing.internal 时，127.0.0.1 的请求不许被拦")
+    log = STATE / "py-no-match.jsonl"
+    script = write_script("py-http-nomatch.py", PY_SCRIPT_HTTP)
+    proc, _ = run_python(script, spec=spec_of("F4", "http", "timeout", "billing.internal"),
+                         log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("STATUS:200" in proc.stdout, f"请求正常拿到 200（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 0, f"宿主正常退出（退出码 {proc.returncode}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_after_semantics(server_port: int) -> None:
+    print("\nafter=1：第一次放行，第二次起注入（一个请求有多次 send，不能按 send 计数）")
+    log = STATE / "py-after.jsonl"
+    script = write_script("py-http-after.py", PY_SCRIPT_HTTP_POST_TWICE)
+    proc, _ = run_python(script, spec=spec_of("F8", "http", "status_500", "127.0.0.1", after=1),
+                         log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("REQ0:STATUS:200" in proc.stdout, f"第一次请求正常（{proc.stdout.strip()!r}）")
+    expect("REQ1:STATUS:500" in proc.stdout, "第二次请求被注入")
+    expect(len([e for e in raw_events(log) if e.get("event") == "injected"]) == 1,
+           f"只记一条 injected（实际 {parsed.injected}）")
+    expect(parsed.injected == {"F8"}, f"injected == {{F8}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_third_party_client_is_covered(server_port: int) -> None:
+    print("\n第三方客户端（requests / urllib3）：走 http.client ⇒ 故障照旧注入，不记 unsupported")
+    url = f"http://127.0.0.1:{server_port}/"
+    root = mkdtemp("attest-fake-requests-")
+    (root / "requests.py").write_text(FAKE_REQUESTS, encoding="utf-8")
+    # 本机装了真 requests 就用真的（真委托链），否则用同形状的假模块。
+    extra: tuple[Path, ...] = () if python_has_module("requests") else (root,)
+    script = write_script("py-requests.py", PY_SCRIPT_REQUESTS)
+    kind = "真 requests" if not extra else "假 requests（同形状委托链）"
+
+    log = STATE / "py-requests-500.jsonl"
+    proc, _ = run_python(script, spec=spec_of("F20", "http", "status_500", "127.0.0.1"),
+                         log=log, args=(url,), extra_path=extra)
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout, f"{kind} 拿到 500（{proc.stdout.strip()!r}）")
+    expect(parsed.injected == {"F20"}, f"injected == {{F20}}（实际 {parsed.injected}）")
+    # 有可用注入路径就不许记 unsupported —— 同一个 id 同时进 injected 与 unsupported，
+    # 会让将来把 unsupported 当「故障没生效」的判据误判一次真注入。
+    expect("F20" not in parsed.unsupported,
+           f"unsupported 里没有 F20（实际 {parsed.unsupported}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+    print("\n第三方客户端 + timeout：宿主自己的 read timeout 仍然是唯一出口")
+    log2 = STATE / "py-requests-timeout.jsonl"
+    proc2, elapsed2 = run_python(script, spec=spec_of("F22", "http", "timeout", "127.0.0.1"),
+                                 log=log2, args=(url,), extra_path=extra)
+    parsed2 = parse_log(log2)
+    expect("ERR:" in proc2.stdout, f"{kind} 拿到超时错误（{proc2.stdout.strip()!r}）")
+    expect(proc2.returncode == 9, f"宿主正常收尾（退出码 {proc2.returncode}）")
+    expect(elapsed2 < 3.0, f"没有把宿主挂住（实际 {elapsed2:.2f}s）")
+    expect(parsed2.injected == {"F22"}, f"injected == {{F22}}（实际 {parsed2.injected}）")
+    expect(not parsed2.errors, f"补丁自己没报错（实际 {parsed2.errors}）")
+
+
+def test_python_patch_records_unsupported_when_http_uninterceptable() -> None:
+    print("\nunsupported：屏蔽 stdlib http ⇒ http 故障拦不到，必须如实记，不能静默不注入")
+    root = mkdtemp("attest-shadow-http-")
+    (root / "http").mkdir()
+    (root / "http" / "__init__.py").write_text("", encoding="utf-8")
+    log = STATE / "py-http-unsupported.jsonl"
+    script = write_script("py-ok-shadow.py", PY_SCRIPT_OK)
+    proc, _ = run_python(script, spec=spec_of("F23", "http", "timeout", "127.0.0.1"),
+                         log=log, extra_path=(root,))
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("F23", "")
+    expect(proc.returncode == 0, f"宿主照常跑完（退出码 {proc.returncode}）")
+    expect("OK" in proc.stdout, f"宿主输出正常（{proc.stdout.strip()!r}）")
+    expect(bool(reason), f"unsupported[F23] 的 reason 非空（实际 {parsed.unsupported}）")
+    expect("http.client" in reason, f"reason 点名拦不到的原因（实际 {reason!r}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_python_patch_db_connect_refused(server_port: int) -> None:
+    print("\ndb connect_refused：端口命中 ⇒ 不真连，抛 ConnectionRefusedError")
+    log = STATE / "py-db-refused.jsonl"
+    # 端口上有真监听：不拦的话 connect 一定成功 —— 拿到拒绝才证明是补丁拦的。
+    script = write_script("py-db-connect.py", PY_SCRIPT_DB_CONNECT)
+    proc, _ = run_python(script, spec=spec_of("F5", "db", "connect_refused", str(server_port)),
+                         log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("ERR:ConnectionRefusedError" in proc.stdout, f"连接被拒（{proc.stdout.strip()!r}）")
+    expect("CONNECTED" not in proc.stdout, "没有真的连上")
+    expect(parsed.injected == {"F5"}, f"injected == {{F5}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+    print("\ndb connect_refused：target=5432（简报取值）")
+    log2 = STATE / "py-db-5432.jsonl"
+    proc2, _ = run_python(script, spec=spec_of("F5b", "db", "connect_refused", "5432"),
+                          log=log2, args=("5432",))
+    parsed2 = parse_log(log2)
+    expect("ERR:ConnectionRefusedError" in proc2.stdout,
+           f"连接被拒（{proc2.stdout.strip()!r}）")
+    expect("CONNECTED" not in proc2.stdout, "没有真的连上")
+    expect(parsed2.injected == {"F5b"}, f"injected == {{F5b}}（实际 {parsed2.injected}）")
+    expect(not parsed2.errors, f"补丁自己没报错（实际 {parsed2.errors}）")
+
+
+def test_python_patch_query_failed_injects_with_fake_driver() -> None:
+    print("\ndb query_failed 注入路径：目标仓库装了 psycopg2 ⇒ Cursor.execute 被拦下")
+    root = mkdtemp("attest-fake-psycopg-")
+    (root / "psycopg2.py").write_text(FAKE_PSYCOPG2, encoding="utf-8")
+    (root / "psycopg.py").write_text(FAKE_DRIVER_BROKEN, encoding="utf-8")
+    script = root / "host.py"
+    script.write_text(PY_SCRIPT_PSYCOPG, encoding="utf-8")
+
+    log = STATE / "py-query-inject.jsonl"
+    proc, _ = run_python(script, spec=spec_of("F15", "db", "query_failed", "5432"),
+                         log=log, args=("5432",), cwd=root, extra_path=(root,))
+    parsed = parse_log(log)
+    expect("EXEC:ERR:OperationalError" in proc.stdout,
+           f"execute 抛驱动自己的错误类型（{proc.stdout.strip()!r}）")
+    expect(parsed.injected == {"F15"}, f"injected == {{F15}}（实际 {parsed.injected}）")
+    expect(not parsed.unsupported, f"装了驱动就不该记 unsupported（实际 {parsed.unsupported}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+    print("\ndb query_failed：端口不匹配 ⇒ 不注入（精确匹配）")
+    log2 = STATE / "py-query-nomatch.jsonl"
+    proc2, _ = run_python(script, spec=spec_of("F16", "db", "query_failed", "6543"),
+                          log=log2, args=("5432",), cwd=root, extra_path=(root,))
+    parsed2 = parse_log(log2)
+    expect("EXEC:OK" in proc2.stdout, f"execute 正常（{proc2.stdout.strip()!r}）")
+    expect(parsed2.injected == set(), f"没有 injected（实际 {parsed2.injected}）")
+    expect(not parsed2.errors, f"补丁自己没报错（实际 {parsed2.errors}）")
+
+
+def test_python_patch_records_unsupported() -> None:
+    print("\nunsupported：规格要 db query_failed 但目标仓库没有可用驱动 ⇒ 必须如实记")
+    root = mkdtemp("attest-broken-psycopg-")
+    (root / "psycopg.py").write_text(FAKE_DRIVER_BROKEN, encoding="utf-8")
+    (root / "psycopg2.py").write_text(FAKE_DRIVER_BROKEN, encoding="utf-8")
+    log = STATE / "py-unsupported.jsonl"
+    script = write_script("py-ok.py", PY_SCRIPT_OK)
+    proc, _ = run_python(script, spec=spec_of("F6", "db", "query_failed", "5432"),
+                         log=log, extra_path=(root,))
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("F6", "")
+    expect(proc.returncode == 0, f"宿主照常跑完（退出码 {proc.returncode}）")
+    expect(bool(reason), f"unsupported[F6] 的 reason 非空（实际 {parsed.unsupported}）")
+    expect("psycopg" in reason, f"reason 点名缺哪个驱动（实际 {reason!r}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_python_patch_unknown_kind_mode_records_unsupported() -> None:
+    print("\n补丁不认识 kind:mode：必须记 unsupported，不能静默不注入")
+    log = STATE / "py-unknown-mode.jsonl"
+    script = write_script("py-ok-unknown.py", PY_SCRIPT_OK)
+    raw = json.dumps({"faults": [{"id": "FX", "kind": "smtp", "mode": "boom",
+                                  "target": "mail.internal", "after": 0}]})
+    proc, _ = run_python(script, spec=raw, log=log)
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("FX", "")
+    expect(proc.returncode == 0, f"宿主照常跑完（退出码 {proc.returncode}）")
+    expect("smtp:boom" in reason, f"reason 点名不认识的组合（实际 {reason!r}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_python_patch_file_write_failed() -> None:
+    print("\nfile write_failed：三个写入口都拦下（open / Path / os.write），读模式放行")
+    log = STATE / "py-file.jsonl"
+    target = str(STATE) + "/"
+    script = write_script("py-write-all.py", PY_SCRIPT_FILE_ALL)
+    victim = STATE / "py-victim.txt"
+    proc, _ = run_python(script, spec=spec_of("F7", "file", "write_failed", target),
+                         log=log, args=(str(victim),))
+    parsed = parse_log(log)
+    expect("ERR-OPEN:OSError:5" in proc.stdout,
+           f"builtins.open 写模式被拦（{proc.stdout.strip()!r}）")
+    expect("ERR-PATH:OSError:5" in proc.stdout, "pathlib.Path.write_text 被拦（它走 io.open）")
+    expect("ERR-FD:OSError:5" in proc.stdout, "os.write（只有 fd）被拦")
+    expect("READ-PASSED" in proc.stdout, "读模式放行")
+    expect(not victim.exists() and not Path(str(victim) + ".path").exists(),
+           "open / pathlib 那两条路没留下文件")
+    # os.write 只拦得到写：os.open 已经把空文件建出来了 —— 内容必须一个字都没有。
+    fd_file = Path(str(victim) + ".fd")
+    expect(not fd_file.exists() or fd_file.stat().st_size == 0,
+           "os.write 那条路没写进任何内容")
+    # 日志就在 target 前缀下：补丁写自己的观测日志不能被自己的故障拦掉。
+    expect(parsed.injected == {"F7"}, f"injected == {{F7}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_python_patch_file_after_semantics() -> None:
+    print("\nafter=1：第一次写成功，第二次起注入")
+    log = STATE / "py-file-after.jsonl"
+    target = str(STATE) + "/"
+    script = write_script("py-write-after.py", PY_SCRIPT_FILE_WRITE)
+    first, second = STATE / "py-after-1.txt", STATE / "py-after-2.txt"
+    proc, _ = run_python(script, spec=spec_of("F8f", "file", "write_failed", target, after=1),
+                         log=log, args=(str(first), str(second)))
+    parsed = parse_log(log)
+    expect(f"WROTE:{first.name}" in proc.stdout, f"第一次写成功（{proc.stdout.strip()!r}）")
+    expect("ERR:OSError:5" in proc.stdout, "第二次写失败")
+    expect(first.exists(), "第一次的文件在")
+    expect(not second.exists(), "第二次的文件不在")
+    expect(parsed.injected == {"F8f"}, f"injected == {{F8f}}（实际 {parsed.injected}）")
+
+
+def test_python_patch_fail_safe_on_bad_spec(server_port: int) -> None:
+    print("\nfail-safe：规格是坏 JSON ⇒ 宿主照常跑完，log 里有一条 error")
+    log = STATE / "py-bad-spec.jsonl"
+    script = write_script("py-http-badspec.py", PY_SCRIPT_HTTP)
+    proc, _ = run_python(script, spec="{not json", log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("STATUS:200" in proc.stdout, f"宿主请求照常成功（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 0, f"宿主没崩（退出码 {proc.returncode}）")
+    expect(bool(parsed.errors.get("")), f"有一条 error 事件（实际 {parsed.errors}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_python_patch_log_write_failure_is_visible(server_port: int) -> None:
+    print("\n观测日志写不进去：故障照旧注入，但必须在 stderr 留痕")
+    log = STATE / "py-no-such-dir" / "fault.jsonl"
+    script = write_script("py-http-badlog.py", PY_SCRIPT_HTTP)
+    proc, _ = run_python(script, spec=spec_of("F14", "http", "status_500", "127.0.0.1"),
+                         log=log, args=(str(server_port),))
+    expect("STATUS:500" in proc.stdout, f"故障照旧注入（{proc.stdout.strip()!r}）")
+    expect("观测日志写不进去" in proc.stderr,
+           f"stderr 说明观测中断（实际 {proc.stderr.strip()[:160]!r}）")
+    expect(not log.exists(), "日志文件确实没写出来")
+
+
+def test_python_patch_baseline_is_silent(server_port: int) -> None:
+    print("\n基线跑：没有规格 ⇒ 补丁是完全静默的 no-op")
+    log = STATE / "py-baseline.jsonl"
+    script = write_script("py-baseline.py", PY_SCRIPT_BASELINE)
+    proc, _ = run_python(script, spec=None, log=log, args=(str(server_port),))
+    expect("STATUS:200" in proc.stdout, f"请求正常（{proc.stdout.strip()!r}）")
+    expect("ASSERT_ENTRY:function" in proc.stdout, "断言入口照样挂着")
+    expect(proc.returncode == 0, f"宿主正常退出（退出码 {proc.returncode}）")
+    expect(not log.exists(), "没有规格就不该写日志")
+
+    print("\n有规格但没有日志路径：不注入（无从观测），且宿主不崩")
+    proc2, _ = run_python(script, spec=spec_of("F9", "http", "timeout", "127.0.0.1"),
+                          log=None, args=(str(server_port),))
+    expect("STATUS:200" in proc2.stdout, f"请求正常（{proc2.stdout.strip()!r}）")
+    expect(proc2.returncode == 0, f"宿主正常退出（退出码 {proc2.returncode}）")
+    expect("ATTEST_FAULT_LOG" in proc2.stderr, "stderr 说明为什么不注入")
+
+
+def test_python_patch_asserted_entry() -> None:
+    print("\nasserted 入口：写一条 asserted 事件，by 指向调用方文件")
+    log = STATE / "py-asserted.jsonl"
+    script = write_script("py-assert.py", PY_SCRIPT_ASSERT)
+    proc, _ = run_python(script, spec=spec_of("F1", "http", "timeout", "billing.internal"),
+                         log=log)
+    parsed = parse_log(log)
+    expect("OK" in proc.stdout, f"宿主照常跑完（{proc.stdout.strip()!r}）")
+    expect(parsed.asserted == {"F1"}, f"asserted == {{F1}}（实际 {parsed.asserted}）")
+    by = [ev.get("by") for ev in raw_events(log) if ev.get("event") == "asserted"]
+    expect(len(by) == 1 and isinstance(by[0], str) and Path(by[0]).name == script.name
+           and by[0] != str(python_patch_path()),
+           f"by 是第一个非补丁文件（实际 {by!r}）")
+
+
+def test_python_patch_sitecustomize_precedence() -> None:
+    print("\n加载顺序：补丁目录排在 PYTHONPATH 最前面 ⇒ 目标仓库的 sitecustomize 盖不掉它")
+    root = mkdtemp("attest-repo-sitecustomize-")
+    (root / "sitecustomize.py").write_text(REPO_SITECUSTOMIZE, encoding="utf-8")
+    log = STATE / "py-precedence.jsonl"
+    script = write_script("py-ok-precedence.py", PY_SCRIPT_OK)
+    proc, _ = run_python(script, spec=spec_of("F24", "db", "connect_refused", "5432"),
+                         log=log, extra_path=(root,))
+    parsed = parse_log(log)
+    expect("REPO-SITECUSTOMIZE" not in proc.stderr,
+           f"目标仓库的 sitecustomize 没被加载（实际 {proc.stderr.strip()[:160]!r}）")
+    expect("OK" in proc.stdout, f"宿主照常跑完（{proc.stdout.strip()!r}）")
+    expect(parsed.injected == set() and parsed.unsupported == {},
+           f"补丁的事件照旧落盘（实际 injected={parsed.injected} unsupported={parsed.unsupported}）")
+
+
+def test_python_patch_does_not_write_target_repo() -> None:
+    print("\nPython 补丁不写目标仓库：模拟的目标仓库目录跑完还是空的")
+    expect(sorted(p.name for p in REPO.iterdir()) == [],
+           f"目标仓库目录没有新增文件（实际 {sorted(p.name for p in REPO.iterdir())}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except AttributeError:
         pass
     srv, url = start_server()
+    port = int(srv.server_address[1])
     try:
         test_patch_file_exists()
         test_node_patch_http_timeout(url)
@@ -712,7 +1403,7 @@ def main() -> int:
         test_node_patch_timeout_respects_request_object_signal(url)
         test_node_patch_set_timeout_cleared_after_response(url)
         test_node_patch_does_not_touch_non_matching_target(url)
-        test_node_patch_db_connect_refused(int(srv.server_address[1]))
+        test_node_patch_db_connect_refused(port)
         test_node_patch_records_unsupported()
         test_node_patch_query_failed_injects_with_fake_pg()
         test_node_patch_unknown_kind_mode_records_unsupported()
@@ -726,7 +1417,29 @@ def main() -> int:
         test_node_patch_log_write_failure_is_visible(url)
         test_node_patch_baseline_is_silent(url)
         test_node_patch_asserted_entry()
+        test_python_patch_entry()
+        test_python_patch_http_timeout(port)
+        test_python_patch_timeout_hangs_without_host_timeout(port)
+        test_python_patch_http_status_500(port)
+        test_python_patch_http_reset(port)
+        test_python_patch_no_late_error_after_conclusion(port)
+        test_python_patch_does_not_touch_non_matching_target(port)
+        test_python_patch_after_semantics(port)
+        test_python_patch_third_party_client_is_covered(port)
+        test_python_patch_records_unsupported_when_http_uninterceptable()
+        test_python_patch_db_connect_refused(port)
+        test_python_patch_query_failed_injects_with_fake_driver()
+        test_python_patch_records_unsupported()
+        test_python_patch_unknown_kind_mode_records_unsupported()
+        test_python_patch_file_write_failed()
+        test_python_patch_file_after_semantics()
+        test_python_patch_fail_safe_on_bad_spec(port)
+        test_python_patch_log_write_failure_is_visible(port)
+        test_python_patch_baseline_is_silent(port)
+        test_python_patch_asserted_entry()
+        test_python_patch_sitecustomize_precedence()
         test_patch_does_not_write_target_repo()
+        test_python_patch_does_not_write_target_repo()
     finally:
         srv.shutdown()
         srv.server_close()

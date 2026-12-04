@@ -1,0 +1,597 @@
+# -*- coding: utf-8 -*-
+"""Python 故障注入补丁 —— 复制成 `sitecustomize.py` 后由 `PYTHONPATH` 前置加载。
+
+两个环境变量（形状由 `fault_inject.py` 钉死，两边不一致的后果是补丁读不到规格、
+全部注入静默失效）：
+
+- `ATTEST_FAULT_SPEC`：`{"faults":[{"id","kind","mode","target","after"}, …]}`
+- `ATTEST_FAULT_LOG`：观测日志（JSONL）路径，事件键名 `event` / `fault_id` /
+  `reason` / `message`，事件类型 `injected` / `asserted` / `unsupported` / `error`
+
+四条硬约束：
+
+1. **target 一律精确匹配**（http 主机名全等、db 端口字符串全等、file 路径前缀）。
+   补丁会被目标仓库的测试进程加载，它也是 python 进程 —— 子串或后缀匹配会把
+   故障打到宿主自己的请求上。
+2. **fail-safe**：整个补丁体包在 try/except 里，任何异常写一条 `error` 事件后静默
+   返回，绝不把异常冒给宿主（`sitecustomize` 抛异常会让解释器打出看不懂的警告）。
+   规格解析失败时写 `error` 并立即 return（不拦任何东西）。拦截器内部出错时写
+   `error` 后退回原始函数。
+3. **拦不到就如实记 `unsupported`**，绝不静默不注入 —— 静默不注入会被下游判成
+   「没故障所以绿」。但**同一个故障点不能同时进 `injected` 与 `unsupported`**：
+   有可用注入路径时（http.client 那条路永远在）不记 `unsupported`，否则下游会把
+   真注入过的故障误判成「没生效」。
+4. **宿主自己的超时是唯一出口**：注入的故障不排任何异步动作（不建线程、不设定时器），
+   所以「结论给出之后补发一个错误」这件事在结构上就不存在。`timeout` 模式把连接
+   换成一端永不写数据的 socketpair —— 宿主自己设的 socket 超时是唯一出口，对端
+   提前关连接也拿不到别的结论。
+
+零第三方依赖：只用 Python 标准库；`http.client` / `pathlib` / `socket` / `json`
+全部**惰性导入**，基线跑（没有规格）时补丁对解释器启动的负担只有 `os` / `sys`。
+
+`after` 的语义：第 `after + 1` 次匹配**起**注入（after=0 ⇒ 第一次就注入）。
+注入是持续性的：故障一旦生效，后续每次匹配都继续注入 —— 只注入一次的话，
+调用方重试一次就把故障躲过去了，判据会看到「有故障点却没影响」。
+"""
+import builtins
+import errno
+import os
+import sys
+
+ENV_SPEC = "ATTEST_FAULT_SPEC"
+ENV_LOG = "ATTEST_FAULT_LOG"
+
+PATCH_PATH = os.path.abspath(__file__)
+
+HTTP_MODES = ("timeout", "status_500", "reset")
+FILE_MODES = ("write_failed",)
+
+#: impl 返回它 ⇒ 没命中，交给原始函数。
+_PASS = object()
+
+
+class _Handled:
+    """impl 返回它 ⇒ 已经处理完，用 `value` 作为返回值（不回落原始函数）。"""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+#: 补丁自己的日志写必须走原始函数 —— 否则 file 类故障会拦到补丁自己写日志，
+#: 写不出事件就等于静默失效。
+_ORIG_OPEN = builtins.open
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_WRITE = os.write
+
+_INSTALLED: set[str] = set()
+_LOGGED_UNSUPPORTED: set[str] = set()
+#: [{spec: {id, kind, mode, target, after}, count: 0}]
+_FAULTS: list[dict] = []
+_LOG_PATH = ""
+
+
+def _warn(text: str) -> None:
+    """唯一的对外通道：观测中断必须看得见（stderr 也写不了时到此为止）。"""
+    try:
+        sys.stderr.write("attest: " + text + "\n")
+    except Exception:
+        pass
+
+
+def _log_event(ev: dict) -> None:
+    """观测日志：**单次 write 一整行** —— 分两次写会被 `parse_log` 静默跳过。
+
+    `O_APPEND` + 一次 `os.write` 让并发进程各写各的行；写不进去时往 stderr 留痕
+    （日志写不进去 ⇒ 故障照常注入却什么都没被观测到，静默吞掉等于把观测中断藏起来）。
+    """
+    if not _LOG_PATH:
+        return
+    try:
+        import json
+        line = (json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = _ORIG_OS_OPEN(_LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    except Exception as e:
+        _warn("观测日志写不进去（%s）：%r" % (_LOG_PATH, e))
+        return
+    try:
+        while line:
+            written = _ORIG_OS_WRITE(fd, line)
+            if written <= 0:
+                # 返回 0 会让下面的切片死循环 —— 宁可不写完也不能把宿主挂住。
+                _warn("观测日志只写进一部分（%s）" % _LOG_PATH)
+                break
+            line = line[written:]
+    except Exception as e:
+        _warn("观测日志写不进去（%s）：%r" % (_LOG_PATH, e))
+    finally:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def _log_error(message: str, fault_id: str = "") -> None:
+    _log_event({"event": "error", "fault_id": fault_id, "message": message})
+
+
+def _log_injected(f: dict) -> None:
+    s = f["spec"]
+    _log_event({"event": "injected", "fault_id": s["id"],
+                "kind": s["kind"], "mode": s["mode"], "target": s["target"]})
+
+
+def _log_unsupported(f: dict, reason: str) -> None:
+    _LOGGED_UNSUPPORTED.add(f["spec"]["id"])
+    _log_event({"event": "unsupported", "fault_id": f["spec"]["id"], "reason": reason})
+
+
+def _should_inject(f: dict) -> bool:
+    """第 after + 1 次匹配起注入。"""
+    f["count"] += 1
+    return f["count"] > f["spec"]["after"]
+
+
+def _pick(kind: str, modes, matches):
+    """第一个「匹配且该注入」的故障点；没匹配的不计数。"""
+    for f in _FAULTS:
+        s = f["spec"]
+        if s["kind"] != kind or s["mode"] not in modes:
+            continue
+        if not matches(s):
+            continue
+        if _should_inject(f):
+            return f
+    return None
+
+
+def _wrap(orig, impl):
+    """包一层拦截器：补丁自己出错 ⇒ 记 error 并退回原始函数；注入的故障由 impl
+    **返回**（异常实例）再由这里抛出 —— 这样注入的故障不会被当成补丁 bug 吞掉。"""
+    def wrapper(*args, **kw):
+        try:
+            out = impl(args, kw)
+        except Exception as e:
+            _log_error("拦截器异常：%r" % (e,))
+            return orig(*args, **kw)
+        if out is _PASS:
+            return orig(*args, **kw)
+        if isinstance(out, _Handled):
+            return out.value
+        if isinstance(out, BaseException):
+            raise out
+        return out
+    return wrapper
+
+
+def _caller_of() -> str:
+    """栈里第一个非补丁文件的路径 —— `asserted` 事件的 `by`。"""
+    try:
+        import traceback
+        for fr in reversed(traceback.extract_stack()):
+            if os.path.abspath(fr.filename) != PATCH_PATH:
+                return fr.filename
+    except Exception:
+        pass
+    return ""
+
+
+# ------------------------------------------------------------------ 规格
+
+
+def _load_spec(raw: str):
+    import json
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        _log_error("规格不是合法 JSON：%r" % (e,))
+        return None
+    rows = data.get("faults") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        _log_error("规格缺 faults 数组")
+        return None
+    out = []
+    for i, r in enumerate(rows):
+        after = 0 if not isinstance(r, dict) or "after" not in r else r.get("after")
+        ok = (isinstance(r, dict)
+              and isinstance(r.get("id"), str) and r["id"]
+              and isinstance(r.get("kind"), str) and r["kind"]
+              and isinstance(r.get("mode"), str) and r["mode"]
+              and isinstance(r.get("target"), str) and r["target"]
+              and isinstance(after, int) and not isinstance(after, bool) and after >= 0)
+        if not ok:
+            # fail-safe：一条不合法就整份作废，不拦任何东西（下游看到 error 会阻塞）。
+            fid = r.get("id") if isinstance(r, dict) and isinstance(r.get("id"), str) else ""
+            _log_error("规格第 %d 条不合法（缺 id/kind/mode/target，或 after 不是非负整数）" % (i + 1), fid)
+            return None
+        out.append({"spec": {"id": r["id"], "kind": r["kind"], "mode": r["mode"],
+                             "target": r["target"], "after": after,
+                             "real": _realpath(r["target"])},
+                    "count": 0})
+    return out
+
+
+# ------------------------------------------------------------------ http
+
+
+def _host_of(conn) -> str:
+    h = getattr(conn, "host", "") or ""
+    if not isinstance(h, str):
+        return ""
+    h = h.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
+def _close(sock) -> None:
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _decide_http(conn) -> None:
+    """一次请求的注入决策 —— 挂在 `putrequest` 上，一个请求只跑一次。
+
+    `putrequest` 是「一次请求」的可靠边界（头 + 体会有多次 `send`，按 `send` 计数
+    会把 `after` 语义弄坏）。urllib3 的 `putrequest` 走 `super()`，所以 requests
+    也被这一层覆盖（实测 urllib3 2.8.0）。
+    """
+    import socket as _socket
+
+    host = _host_of(conn)
+    f = _pick("http", HTTP_MODES, lambda s: s["target"] == host) if host else None
+    if f is None:
+        conn._attest_mode = None
+        return
+    mode = f["spec"]["mode"]
+    old = getattr(conn, "sock", None)
+    if mode == "reset":
+        conn._attest_mode = None
+        _close(old)
+        conn.sock = None
+        _log_injected(f)
+        raise ConnectionResetError(errno.ECONNRESET, "attest 注入：http reset")
+
+    # 换成一端永不写数据的 socketpair：不真连、不碰真实服务器，对端提前关连接也
+    # 拿不到别的结论 —— 宿主自己设的 socket 超时是 timeout 故障的唯一出口。
+    srv, cli = _socket.socketpair()
+    try:
+        cli.settimeout(getattr(conn, "timeout", None))
+    except Exception:
+        pass
+    if mode == "status_500":
+        body = b"attest injected fault"
+        srv.sendall(b"HTTP/1.1 500 Internal Server Error\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: %d\r\n"
+                    b"Connection: close\r\n\r\n" % len(body) + body)
+    # 构造成功之后才记 injected —— 构造抛错时宿主根本遇不到故障，不能声称注入过。
+    conn.sock = cli
+    conn._attest_peer = srv  # 留着引用：被 GC 掉的话对端会读到 EOF
+    conn._attest_mode = mode
+    _close(old)
+    _log_injected(f)
+
+
+def _http_send_impl(args, kw):
+    """本请求已注入 ⇒ 请求字节一律吞掉（不真发，也就不会把 socketpair 写满）。"""
+    if getattr(args[0], "_attest_mode", None):
+        return _Handled(None)
+    return _PASS
+
+
+def _install_http() -> None:
+    http_faults = [f for f in _FAULTS if f["spec"]["kind"] == "http"]
+    if not http_faults:
+        return
+    try:
+        import http.client as _hc
+        cls = getattr(_hc, "HTTPConnection", None)
+        orig_put = getattr(cls, "putrequest", None) if cls is not None else None
+        orig_send = getattr(cls, "send", None) if cls is not None else None
+    except Exception as e:
+        for f in http_faults:
+            _log_unsupported(f, "http.client 不可用（%r），http 故障拦不到" % (e,))
+        return
+    if not callable(orig_put) or not callable(orig_send):
+        for f in http_faults:
+            _log_unsupported(f, "http.client.HTTPConnection 的 putrequest/send 不可用，"
+                                "http 故障拦不到")
+        return
+
+    def putrequest(*args, **kw):
+        conn = args[0]
+        # 先让原始 putrequest 跑：它抛错就说明这不是一次真请求，不该注入也不该记数。
+        out = orig_put(*args, **kw)
+        try:
+            _decide_http(conn)
+        except ConnectionResetError:
+            raise  # 注入的故障，原样抛给宿主
+        except Exception as e:
+            _log_error("拦截器异常：%r" % (e,))
+            conn._attest_mode = None
+        return out
+
+    cls.putrequest = putrequest
+    cls.send = _wrap(orig_send, _http_send_impl)
+    # 键在拦截器真正装上之后才加 —— 否则收尾循环会把「没装上」当成「装上了」。
+    for mode in HTTP_MODES:
+        _INSTALLED.add("http:" + mode)
+
+
+# ------------------------------------------------------------------ db
+
+
+def _port_of_addr(addr) -> str:
+    if isinstance(addr, tuple) and len(addr) >= 2:
+        return str(addr[1])
+    return ""
+
+
+def _connect_impl(args, kw):
+    addr = args[1] if len(args) > 1 else kw.get("address")
+    port = _port_of_addr(addr)
+    if not port:
+        return _PASS
+    f = _pick("db", ("connect_refused",), lambda s: s["target"] == port)
+    if f is None:
+        return _PASS
+    _log_injected(f)
+    return ConnectionRefusedError(errno.ECONNREFUSED, "attest 注入：connect_refused %s" % port)
+
+
+def _connect_ex_impl(args, kw):
+    addr = args[1] if len(args) > 1 else kw.get("address")
+    port = _port_of_addr(addr)
+    if not port:
+        return _PASS
+    f = _pick("db", ("connect_refused",), lambda s: s["target"] == port)
+    if f is None:
+        return _PASS
+    _log_injected(f)
+    return _Handled(errno.ECONNREFUSED)  # connect_ex 不抛，返回 errno
+
+
+def _port_of_cursor(cursor) -> str:
+    """从游标/连接上读端口；读不到就返回空串（不匹配 ⇒ 宁可浮现为「没注入」也不误伤）。"""
+    for obj in (getattr(cursor, "connection", None), cursor):
+        if obj is None:
+            continue
+        for holder in (getattr(obj, "info", None), obj):
+            if holder is None:
+                continue
+            port = getattr(holder, "port", None)
+            if port is not None:
+                return str(port)
+    return ""
+
+
+def _install_query_failed(f: dict) -> None:
+    import importlib
+
+    target = f["spec"]["target"]
+    patched = 0
+    missing = []
+    for name in ("psycopg", "psycopg2"):
+        try:
+            mod = importlib.import_module(name)
+        except Exception as e:
+            missing.append("%s（%r）" % (name, e))
+            continue
+        cursor = getattr(mod, "Cursor", None)
+        if cursor is None:
+            cursor = getattr(getattr(mod, "extensions", None), "cursor", None)
+        orig = getattr(cursor, "execute", None) if cursor is not None else None
+        if not callable(orig):
+            missing.append("%s（没有可拦的 Cursor.execute）" % name)
+            continue
+        err_cls = (getattr(mod, "OperationalError", None) or getattr(mod, "Error", None)
+                   or RuntimeError)
+
+        def impl(args, kw, _f=f, _target=target, _err=err_cls):
+            port = _port_of_cursor(args[0])
+            if port != _target or not _should_inject(_f):
+                return _PASS
+            _log_injected(_f)
+            return _err("attest 注入：query_failed")
+
+        cursor.execute = _wrap(orig, impl)
+        patched += 1
+    if patched == 0:
+        _log_unsupported(f, "目标仓库找不到可拦的驱动（%s），db query_failed 拦不到"
+                         % "、".join(missing))
+    else:
+        _INSTALLED.add("db:query_failed")
+
+
+def _install_db() -> None:
+    import socket as _socket
+
+    refused = [f for f in _FAULTS
+               if f["spec"]["kind"] == "db" and f["spec"]["mode"] == "connect_refused"]
+    if refused:
+        cls = _socket.socket
+        orig = getattr(cls, "connect", None)
+        if callable(orig):
+            cls.connect = _wrap(orig, _connect_impl)
+            orig_ex = getattr(cls, "connect_ex", None)
+            if callable(orig_ex):
+                cls.connect_ex = _wrap(orig_ex, _connect_ex_impl)
+            _INSTALLED.add("db:connect_refused")
+        else:
+            for f in refused:
+                _log_unsupported(f, "socket.socket.connect 不可用，db connect_refused 拦不到")
+    for f in _FAULTS:
+        if f["spec"]["kind"] == "db" and f["spec"]["mode"] == "query_failed":
+            _install_query_failed(f)
+
+
+# ------------------------------------------------------------------ file
+
+
+def _realpath(p: str) -> str:
+    try:
+        return os.path.realpath(p)
+    except Exception:
+        return p
+
+
+def _path_of(p) -> str:
+    if isinstance(p, int):
+        return ""  # fd
+    if isinstance(p, str):
+        return p
+    try:
+        p = os.fspath(p)
+    except Exception:
+        return ""
+    if isinstance(p, bytes):
+        return p.decode("utf-8", "replace")
+    return p if isinstance(p, str) else ""
+
+
+def _path_hit(path: str, spec: dict) -> bool:
+    """路径前缀匹配。
+
+    第二道比对走 realpath：macOS 上 `/var` → `/private/var`，宿主给的路径与
+    `os.write` 从 fd 反解出来的路径可能差一层；不补这一道的话 `os.write` 那条路
+    会静默不注入。仍然是前缀匹配，不会误伤别处的写。
+    """
+    if not path:
+        return False
+    if path.startswith(spec["target"]):
+        return True
+    return _realpath(path).startswith(spec["real"])
+
+
+def _is_write_mode(mode) -> bool:
+    return isinstance(mode, str) and any(c in mode for c in "wax+")
+
+
+def _file_fault(path: str):
+    if not path:
+        return None
+    return _pick("file", FILE_MODES, lambda s: _path_hit(path, s))
+
+
+def _open_impl(args, kw):
+    mode = kw.get("mode", args[1] if len(args) > 1 else "r")
+    if not _is_write_mode(mode):
+        return _PASS
+    path = _path_of(args[0] if args else kw.get("file"))
+    f = _file_fault(path)
+    if f is None:
+        return _PASS
+    _log_injected(f)
+    return OSError(errno.EIO, "attest 注入：write_failed", path)
+
+
+def _path_open_impl(args, kw):
+    """`pathlib.Path.open` —— `Path.write_text` / `write_bytes` 走的是 `io.open`，
+    拦 `builtins.open` 拦不到它们，所以必须单独拦这一层。"""
+    mode = kw.get("mode", args[1] if len(args) > 1 else "r")
+    if not _is_write_mode(mode):
+        return _PASS
+    path = _path_of(args[0])
+    f = _file_fault(path)
+    if f is None:
+        return _PASS
+    _log_injected(f)
+    return OSError(errno.EIO, "attest 注入：write_failed", path)
+
+
+def _fd_path(fd) -> str:
+    try:
+        fd = int(fd)
+    except Exception:
+        return ""
+    try:
+        return os.readlink("/proc/self/fd/%d" % fd)  # Linux
+    except Exception:
+        pass
+    try:
+        import fcntl
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)  # macOS
+        return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _os_write_impl(args, kw):
+    """`os.write(fd, …)` 只拿得到 fd —— 解析不出路径就放行（宁可漏注入也不误伤）。"""
+    path = _fd_path(args[0] if args else kw.get("fd"))
+    f = _file_fault(path)
+    if f is None:
+        return _PASS
+    _log_injected(f)
+    return OSError(errno.EIO, "attest 注入：write_failed", path)
+
+
+def _install_file() -> None:
+    if not any(f["spec"]["kind"] == "file" for f in _FAULTS):
+        return
+    builtins.open = _wrap(_ORIG_OPEN, _open_impl)
+    os.write = _wrap(_ORIG_OS_WRITE, _os_write_impl)
+    _INSTALLED.add("file:write_failed")
+    try:
+        import pathlib
+        orig = getattr(pathlib.Path, "open", None)
+        if callable(orig):
+            pathlib.Path.open = _wrap(orig, _path_open_impl)
+    except Exception as e:
+        # pathlib 那条路装不上 ⇒ 走 pathlib 的宿主会静默不注入，必须留痕。
+        _log_error("pathlib 拦截装不上：%r" % (e,))
+
+
+# ------------------------------------------------------------------ 入口
+
+
+def _assert_fault(fault_id) -> None:
+    try:
+        _log_event({"event": "asserted",
+                    "fault_id": "" if fault_id is None else str(fault_id),
+                    "by": _caller_of()})
+    except Exception:
+        pass  # 断言入口也不能把异常冒给宿主
+
+
+def _main() -> None:
+    global _LOG_PATH
+    # 断言入口先挂上：规格解析失败时宿主仍要能调用它，不能因为补丁早退就把
+    # AttributeError 冒给宿主。它不拦任何东西。
+    builtins.__attest_assert_fault = _assert_fault
+    _LOG_PATH = os.environ.get(ENV_LOG, "") or ""
+    raw = os.environ.get(ENV_SPEC)
+    if not raw:
+        return  # 基线跑：没有规格 ⇒ 什么都不拦
+    if not _LOG_PATH:
+        # 没有日志路径就无从记录观测，注入了也只会被判成「没故障」—— 不拦。
+        _warn("ATTEST_FAULT_LOG 未设置，故障补丁不注入")
+        return
+    faults = _load_spec(raw)
+    if faults is None:
+        return
+    _FAULTS.extend(faults)
+
+    _install_http()
+    _install_db()
+    _install_file()
+
+    for f in _FAULTS:
+        key = f["spec"]["kind"] + ":" + f["spec"]["mode"]
+        if key in _INSTALLED or f["spec"]["id"] in _LOGGED_UNSUPPORTED:
+            continue
+        _log_unsupported(f, "补丁不认识 " + key)
+
+
+try:
+    _main()
+except Exception as e:  # noqa: BLE001 —— sitecustomize 绝不能把异常冒给宿主
+    try:
+        _log_error("补丁加载异常：%r" % (e,))
+    except Exception:
+        pass

@@ -46,6 +46,9 @@ EVENTS: tuple[str, ...] = ("injected", "asserted", "unsupported", "error")
 #: Node 注入补丁的文件名（与本模块同目录）
 NODE_PATCH_NAME = "fault_patch_node.js"
 
+#: Python 注入补丁的文件名（与本模块同目录）
+PYTHON_PATCH_NAME = "fault_patch_python.py"
+
 #: http 的 target 形态：字母、数字、点、连字符
 _HOST_RE = re.compile(r"[A-Za-z0-9.-]+")
 #: db 的 target 形态：纯 ASCII 数字
@@ -83,6 +86,16 @@ def node_patch_path() -> Path:
     调用方拿它拼 `NODE_OPTIONS=--require <path>` 挂进目标仓库的测试进程。
     """
     return Path(__file__).resolve().parent / NODE_PATCH_NAME
+
+
+def python_patch_path() -> Path:
+    """Python 注入补丁文件的绝对路径。
+
+    调用方把它**复制**成临时目录里的 `sitecustomize.py`，再把该临时目录排在
+    `PYTHONPATH` **最前面** —— 排在后面的话，目标仓库自己的 `sitecustomize.py`
+    会把它盖掉，补丁静默失效。
+    """
+    return Path(__file__).resolve().parent / PYTHON_PATCH_NAME
 
 
 def validate_target(kind: str, target: str) -> str | None:

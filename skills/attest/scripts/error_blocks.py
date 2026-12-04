@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from decision_points import (  # noqa: E402
-    _parse_ts_json, _probe_script, _py_dotted, _run_ts_script, detect_backend)
+    _parse_ts_json, _probe_script, _run_ts_script, detect_backend)
 
 #: 可观测性关键词 —— 子串匹配、不区分大小写（`logger.warning` 命中 `warn`）。
 OBSERVABLE_WORDS: tuple[str, ...] = (
@@ -65,11 +65,29 @@ def _is_observable_name(name: str) -> bool:
     return any(word in low for word in OBSERVABLE_WORDS)
 
 
+def _py_callee_name(func: ast.AST) -> str:
+    """被调方的点号路径；根不是标识符时退回末段。
+
+    与 JS 侧 `calleeInfo().path` 同一条规则 —— 两侧判定必须一致：
+    `self.logger.info` ⇒ `self.logger.info`；`get_logger().error` 与
+    `handlers[0].log` 的根是 Call / Subscript ⇒ 退回末段 `error` / `log`。
+    """
+    parts: list[str] = []
+    cur = func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return parts[0] if parts else ""
+
+
 def _py_observable(node: ast.AST) -> bool:
     """块里有没有一个「把错误记下来」的调用。"""
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
-            name = _py_dotted(sub.func)
+            name = _py_callee_name(sub.func)
             if name and _is_observable_name(name):
                 return True
     return False
@@ -108,11 +126,16 @@ def python_error_blocks(file: str, source: str) -> tuple[list[ErrorBlock], str]:
     return blocks, ""
 
 
-def _read_source(root: Path, rel: str) -> str:
+def _read_source(root: Path, rel: str) -> tuple[str, str]:
+    """⇒ (源码, 读不到的原因)；读得到时原因是空串。
+
+    读不到**不能**当成空文件：`ast.parse("")` 会成功，于是「从没读过的文件」
+    被算成解析成功 ⇒ 报告为一个文件宣称 L3 却一个块都没有。
+    """
     try:
-        return (Path(root) / rel).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+        return (Path(root) / rel).read_text(encoding="utf-8", errors="replace"), ""
+    except OSError as exc:
+        return "", f"读不到（{exc.strerror or exc}）"
 
 
 def _ts_error_blocks(root: Path, ts_files: list[str],
@@ -123,7 +146,7 @@ def _ts_error_blocks(root: Path, ts_files: list[str],
     payload_files = [{"abs": str((root / rel).resolve()), "rel": rel}
                      for rel in ts_files if (root / rel).is_file()]
     if not payload_files:
-        return [], ""
+        return [], "TS/JS 侧降级：没有可解析的 TS/JS 文件（文件不存在或不是普通文件）"
     payload = {"kind": backend.kind, "cwd": str(Path(root).resolve()),
                "files": payload_files,
                "nodePath": str(Path(backend.package_dir).parent)}
@@ -158,12 +181,17 @@ def extract_error_blocks(root: Path, files: list[str],
     blocks: list[ErrorBlock] = []
     notes: list[str] = []
     used: list[str] = []
-    rank = 3
+    # 没有任何输入文件 ⇒ 什么都没分析过，绝不能报 L3 加一张静默的空清单
+    rank = 1 if not files else 3
 
     if py_files:
         parsed = 0
         for rel in py_files:
-            got, err = python_error_blocks(rel, _read_source(root, rel))
+            src, read_err = _read_source(root, rel)
+            if read_err:
+                notes.append(f"{rel} {read_err}")
+                continue
+            got, err = python_error_blocks(rel, src)
             blocks.extend(got)
             if err:
                 notes.append(f"{rel} {err}")

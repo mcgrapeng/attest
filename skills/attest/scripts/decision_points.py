@@ -1216,16 +1216,6 @@ function analyzeFiles(backend, files) {
       if (n.kind === SK.PropertyAccessExpression) return text(n.name);
       return null;
     };
-    const callee = (node) => {
-      const e = node.expression;
-      if (!e) return { name: null, obj: null };
-      if (e.kind === SK.Identifier) return { name: text(e), obj: null };
-      if (e.kind === SK.PropertyAccessExpression) {
-        const obj = e.expression.kind === SK.Identifier ? text(e.expression) : null;
-        return { name: text(e.name), obj: obj };
-      }
-      return { name: null, obj: null };
-    };
         const visit = (node, anchor) => {
       const k = node.kind;
       if (k === SK.IfStatement) {
@@ -1263,7 +1253,7 @@ function analyzeFiles(backend, files) {
           if (!isConst) emit("concurrency", node, "module-level let/var", anchor);
         }
       } else if (k === SK.CallExpression || k === SK.NewExpression) {
-        const c = callee(node);
+        const c = calleeInfo(SK, node);
         if (c.name) {
           const n = norm(c.name);
           const shown = c.obj ? c.obj + "." + c.name + "()" : c.name + "()";
@@ -1313,17 +1303,34 @@ function observableName(name) {
   return OBSERVABLE_WORDS.some((w) => low.indexOf(w) >= 0);
 }
 
-function calleeNameOf(SK, node) {
+// 被调方三件套：末段 / 接收者（仅裸标识符）/ 完整点号路径。
+// `path` 给可观测性判定用：根是标识符或 `this` 时给完整点号链
+// （`this.logger.info`），根是别的（`getLogger().error`、`handlers[0].log`）
+// 退回末段 —— Python 侧 `_py_callee_name` 是同一条规则，两侧判定必须一致。
+function calleeInfo(SK, node) {
   const e = node.expression;
-  if (!e) return "";
-  if (e.kind === SK.Identifier) return text(e) || "";
-  if (e.kind === SK.PropertyAccessExpression) {
-    const obj = e.expression && e.expression.kind === SK.Identifier
-      ? (text(e.expression) || "") : "";
-    const nm = text(e.name) || "";
-    return obj ? obj + "." + nm : nm;
+  if (!e) return { name: null, obj: null, path: "" };
+  if (e.kind === SK.Identifier) {
+    const nm = text(e);
+    return { name: nm, obj: null, path: nm || "" };
   }
-  return "";
+  if (e.kind === SK.PropertyAccessExpression) {
+    const nm = text(e.name);
+    const obj = e.expression && e.expression.kind === SK.Identifier
+      ? text(e.expression) : null;
+    const parts = [];
+    let cur = e;
+    while (cur && cur.kind === SK.PropertyAccessExpression) {
+      parts.unshift(text(cur.name) || "");
+      cur = cur.expression;
+    }
+    let root = "";
+    if (cur && cur.kind === SK.Identifier) root = text(cur) || "";
+    else if (cur && cur.kind === SK.ThisKeyword) root = "this";
+    return { name: nm, obj: obj,
+             path: root ? [root].concat(parts).join(".") : (nm || "") };
+  }
+  return { name: null, obj: null, path: "" };
 }
 
 function hasObservableCall(backend, node) {
@@ -1332,11 +1339,29 @@ function hasObservableCall(backend, node) {
   const walk = (n) => {
     if (found) return;
     if ((n.kind === SK.CallExpression || n.kind === SK.NewExpression) &&
-        observableName(calleeNameOf(SK, n))) { found = true; return; }
+        observableName(calleeInfo(SK, n).path)) { found = true; return; }
     backend.forEachChild(n, walk);
   };
   walk(node);
   return found;
+}
+
+// 包住这个检查的 if / while：穿过 && / || / 括号 / 取反往上爬，条件里含该节点的
+// 那个语句就是块 —— `if (err !== null && retryable) { log(err); }` 只看直接父节点
+// 会退化成裸二元表达式，块里没有调用可看 ⇒ observable 恒为 False（假红）。
+function enclosingGuard(SK, node) {
+  let cur = node;
+  for (let depth = 0; depth < 8; depth++) {
+    const p = cur.parent;
+    if (!p) return node;
+    if (p.kind === SK.IfStatement || p.kind === SK.WhileStatement) {
+      return p.expression === cur ? p : node;
+    }
+    if (p.kind === SK.BinaryExpression || p.kind === SK.ParenthesizedExpression ||
+        p.kind === SK.PrefixUnaryExpression) { cur = p; continue; }
+    return node;
+  }
+  return node;
 }
 
 function collectErrorBlocks(backend, files) {
@@ -1390,11 +1415,8 @@ function collectErrorBlocks(backend, files) {
           const rightNull = isNull(node.right);
           const other = leftNull ? node.right : node.left;
           if (leftNull !== rightNull && ERROR_NAMES.has(errorNameOf(SK, other))) {
-            // 块取包住这个检查的 if —— 光看表达式永远判不出「错误有没有被记下来」
-            const p = node.parent;
-            const target = (p && p.kind === SK.IfStatement && p.expression === node)
-              ? p : node;
-            push("errcheck", target, firstLine(node));
+            // 块取包住这个检查的 if / while —— 光看表达式永远判不出「错误有没有被记下来」
+            push("errcheck", enclosingGuard(SK, node), firstLine(node));
           }
         }
       }

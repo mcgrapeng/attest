@@ -16,6 +16,7 @@ TS 的 `catch` / `.catch()` / `!== null` 检查。每块带范围（起止行）
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -23,6 +24,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import decision_points  # noqa: E402
+import error_blocks  # noqa: E402
 from decision_points import TsBackend, detect_backend  # noqa: E402
 from error_blocks import (  # noqa: E402
     ErrorBlock,
@@ -248,6 +251,115 @@ def test_errcheck_requires_error_identifier() -> None:
                                               f"（实际 {got[0].kind}）")
 
 
+def test_observable_agrees_across_languages() -> None:
+    print("\n可观测性：Python 与 TS/JS 同一份调用必须判成同一个结果")
+    backend = _find_backend()
+    if backend is None:
+        print("  skip 本机没有可用的 TypeScript 后端")
+        return
+    pairs = [
+        # (Python 调用, TS 调用, 期望 observable)
+        ("self.logger.info(e)", "this.logger.info(e)", True),
+        ("get_logger().error(e)", "getLogger().error(e)", True),
+        ("handlers[0].log(e)", "handlers[0].log(e)", True),
+        ("cleanup()", "cleanup()", False),
+    ]
+    for py_call, ts_call, want in pairs:
+        py_src = ("def f():\n"
+                  "    try:\n"
+                  "        g()\n"
+                  "    except ValueError as e:\n"
+                  f"        {py_call}\n")
+        ts_src = ("function f() {\n"
+                  "  try {\n"
+                  "    g();\n"
+                  "  } catch (e) {\n"
+                  f"    {ts_call};\n"
+                  "  }\n"
+                  "}\n")
+        py_blocks, _err = python_error_blocks("a.py", py_src)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "src/a.ts", ts_src)
+            an = extract_error_blocks(root, ["src/a.ts"])
+        ts_blocks = [b for b in an.blocks if b.kind == "catch"]
+        expect(len(py_blocks) == 1 and len(ts_blocks) == 1,
+               f"{py_call} / {ts_call} 各产一个块"
+               f"（实际 {len(py_blocks)} / {len(ts_blocks)}）")
+        if not py_blocks or not ts_blocks:
+            continue
+        got_py, got_ts = py_blocks[0].observable, ts_blocks[0].observable
+        expect(got_py == got_ts,
+               f"{py_call} 与 {ts_call} 判定相同（实际 {got_py} / {got_ts}）")
+        expect(got_py == want,
+               f"{py_call} / {ts_call} ⇒ observable={want}（实际 {got_py}）")
+
+
+def test_errcheck_climbs_to_enclosing_guard() -> None:
+    print("\nerrcheck：复合条件 / while / 括号都要爬到包住它的语句")
+    backend = _find_backend()
+    if backend is None:
+        print("  skip 本机没有可用的 TypeScript 后端")
+        return
+    for head in ("if (err !== null && retryable)", "while (err !== null)",
+                 "if ((err !== null))"):
+        src = ("function f() {\n"
+               f"  {head} {{\n"
+               "    log(err);\n"
+               "  }\n"
+               "}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "src/a.ts", src)
+            an = extract_error_blocks(root, ["src/a.ts"])
+        got = [b for b in an.blocks if b.kind == "errcheck"]
+        expect(len(got) == 1, f"{head} ⇒ 1 个 errcheck（实际 {len(got)}）")
+        if not got:
+            continue
+        expect(got[0].observable,
+               f"{head} 块里有 log ⇒ observable（实际 {got[0].observable}）")
+        expect((got[0].start_line, got[0].end_line) == (2, 4),
+               f"{head} 范围是 2-4（实际 {got[0].start_line}-{got[0].end_line}）")
+
+
+def test_unreadable_or_missing_inputs_do_not_claim_l3() -> None:
+    print("\n读不到 / 没有输入文件：绝不报 L3 加一张静默的空清单")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        an_py = extract_error_blocks(root, ["nope.py"])
+        expect(an_py.level != "L3",
+               f"Python 文件读不到 ⇒ 不是 L3（实际 {an_py.level}：{an_py.note}）")
+        expect(an_py.blocks == [], f"读不到的文件不产块（实际 {an_py.blocks}）")
+        expect("读不到" in an_py.note, f"note 写明读不到（实际 {an_py.note!r}）")
+
+        an_none = extract_error_blocks(root, [])
+        expect(an_none.level != "L3",
+               f"files 为空 ⇒ 不是 L3（实际 {an_none.level}）")
+        expect(an_none.blocks == [], "files 为空不产块")
+
+        _write(root, "src/real.ts", "export const x = 1;\n")
+        if _find_backend() is None:
+            print("  skip 本机没有可用的 TypeScript 后端（TS 文件不存在那条路径）")
+        else:
+            an_ts = extract_error_blocks(root, ["src/nope.ts"])
+            expect(an_ts.level != "L3",
+                   f"TS 文件不存在 ⇒ 不是 L3（实际 {an_ts.level}：{an_ts.note}）")
+            expect(an_ts.blocks == [], f"不存在的 TS 文件不产块（实际 {an_ts.blocks}）")
+            expect("降级" in an_ts.note, f"note 写明降级（实际 {an_ts.note!r}）")
+
+
+def test_observable_word_tables_match() -> None:
+    print("\n可观测词表：Python 侧与内嵌 JS 侧必须逐字相同")
+    m = re.search(r"const OBSERVABLE_WORDS = \[(.*?)\];",
+                  decision_points._TS_SCRIPT, re.S)
+    expect(m is not None, "内嵌 JS 里找得到 OBSERVABLE_WORDS")
+    if m is None:
+        return
+    js_words = tuple(re.findall(r'"([^"]+)"', m.group(1)))
+    expect(js_words == error_blocks.OBSERVABLE_WORDS,
+           f"两侧词表相同（JS {js_words} / Python {error_blocks.OBSERVABLE_WORDS}）")
+
+
 def test_dataclasses_have_briefed_fields() -> None:
     print("\n数据模型：字段与简报一致")
     b = ErrorBlock(file="a.py", start_line=1, end_line=2, kind="except",
@@ -275,6 +387,10 @@ def main() -> int:
     test_ts_no_backend_keeps_python_blocks()
     test_ts_catch_block_via_backend()
     test_errcheck_requires_error_identifier()
+    test_observable_agrees_across_languages()
+    test_errcheck_climbs_to_enclosing_guard()
+    test_unreadable_or_missing_inputs_do_not_claim_l3()
+    test_observable_word_tables_match()
     test_dataclasses_have_briefed_fields()
     print()
     if FAILURES:

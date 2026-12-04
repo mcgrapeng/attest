@@ -26,6 +26,7 @@ sys.path.insert(0, str(HERE))
 
 import decision_points  # noqa: E402
 import error_blocks  # noqa: E402
+import readiness  # noqa: E402
 from decision_points import TsBackend, detect_backend  # noqa: E402
 from error_blocks import (  # noqa: E402
     ErrorBlock,
@@ -372,6 +373,34 @@ def test_dataclasses_have_briefed_fields() -> None:
            "ErrorBlockAnalysis 四个字段")
 
 
+# ---------------------------------------------------------------- 覆盖率合并
+
+
+def test_merge_coverage_keeps_uncovered() -> None:
+    print("\n覆盖率合并：输出保留未覆盖行（各次未覆盖的交集）")
+    per_run = [
+        {"a.ts": {"line": 50.0, "branch": 0.0, "func": 0.0, "_uncovered": {3, 4, 5}}},
+        {"a.ts": {"line": 60.0, "branch": 0.0, "func": 0.0, "_uncovered": {4, 5, 6}}},
+    ]
+    rec = readiness._merge_coverage(per_run)["a.ts"]
+    expect(rec.get("uncovered") == {4, 5},
+           f"uncovered = 各次未覆盖的交集（实际 {rec.get('uncovered')}）")
+    # 三个既有键的值与计算方式不许变
+    expect((rec["line"], rec["branch"], rec["func"]) == (75.0, 0.0, 0.0),
+           f"line/branch/func 没变（实际 {rec['line']}/{rec['branch']}/{rec['func']}）")
+
+
+def test_merge_coverage_single_run_keeps_all_uncovered() -> None:
+    print("\n覆盖率合并：只跑过一次 ⇒ 未覆盖行原样保留")
+    per_run = [{"a.ts": {"line": 50.0, "branch": 1.0, "func": 2.0,
+                          "_uncovered": {7, 8}}}]
+    rec = readiness._merge_coverage(per_run)["a.ts"]
+    expect(rec.get("uncovered") == {7, 8},
+           f"uncovered = {7, 8}（实际 {rec.get('uncovered')}）")
+    expect((rec["line"], rec["branch"], rec["func"]) == (50.0, 1.0, 2.0),
+           f"line/branch/func 没变（实际 {rec['line']}/{rec['branch']}/{rec['func']}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -392,6 +421,8 @@ def main() -> int:
     test_unreadable_or_missing_inputs_do_not_claim_l3()
     test_observable_word_tables_match()
     test_dataclasses_have_briefed_fields()
+    test_merge_coverage_keeps_uncovered()
+    test_merge_coverage_single_run_keeps_all_uncovered()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} 项失败:")

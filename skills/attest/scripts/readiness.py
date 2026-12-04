@@ -756,6 +756,7 @@ def _merge_coverage(per_run: list[dict[str, dict]]) -> dict[str, dict]:
 
     - 行覆盖率：未覆盖行取交集 ⇒ 稳定且语义正确（"有没有被任何测试执行过"）
     - 分支/函数：没有区间数据可并 ⇒ 取最大值（偏保守）
+    - 未覆盖行本身也输出（键 `uncovered`）—— 给"错误路径没触达"那条判据用
     """
     names = set().union(*(set(r) for r in per_run)) if per_run else set()
     out: dict[str, dict] = {}
@@ -778,6 +779,8 @@ def _merge_coverage(per_run: list[dict[str, dict]]) -> dict[str, dict]:
             "line": round(line, 2),
             "branch": max(rec["branch"] for rec in recs),
             "func": max(rec["func"] for rec in recs),
+            # 未覆盖行也留着 —— "错误路径没被任何测试跑到"这条判据要读它。
+            "uncovered": set(never),
         }
     return out
 

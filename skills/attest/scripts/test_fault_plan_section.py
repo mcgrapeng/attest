@@ -213,7 +213,7 @@ def test_separator_after_data_row_does_not_silently_drop() -> None:
 
 
 def test_blank_line_separates_two_tables() -> None:
-    print("\n两张用空行隔开的表：第二张不并进第一张")
+    print("\n两张用空行隔开的表：第二张不并进第一张，且丢行要报红")
     plan = _plan("## 故障策略\n\n" + HEADER
                  + "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n"
                  + "\n"
@@ -221,8 +221,41 @@ def test_blank_line_separates_two_tables() -> None:
     rows = parse_fault_rows(plan)
     expect([r.id for r in rows] == ["F1"],
            f"只解析第一张表的 F1（实际 {[r.id for r in rows]}）")
-    expect(fault_section_errors(plan) == [],
-           f"第二张表不产生红（实际 {fault_section_errors(plan)}）")
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "中断"), f"第二张表被丢掉要报红（实际 {errs}）")
+    expect(_any(errs, "还有 2 行"), f"点名丢掉的行数（实际 {errs}）")
+
+
+def test_blank_line_between_data_rows_is_reported() -> None:
+    print("\n数据行之间夹空行：后面的行不能静默消失")
+    plan = _plan("## 故障策略\n\n" + HEADER
+                 + "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n"
+                 + "\n"
+                 + "| F2 | db query_failed | 5432 | 回滚 | 否 | | |\n")
+    errs = fault_section_errors(plan)
+    expect(bool(errs), f"报红非空（实际 {errs}）")
+    expect(_any(errs, "中断"), f"点名表格中断（实际 {errs}）")
+    expect(_any(errs, "还有 1 行"), f"点名后面还有 1 行（实际 {errs}）")
+    expect(_any(errs, "解析出 1 行"), f"点名只解析出 1 行（实际 {errs}）")
+    expect([r.id for r in parse_fault_rows(plan)] == ["F1"],
+           f"解析出的仍是 F1（实际 {[r.id for r in parse_fault_rows(plan)]}）")
+
+    print("\n空行是节内容的自然结尾（后面没有表格行）：不报这条红")
+    plan2 = _plan("## 故障策略\n\n" + HEADER
+                  + "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n"
+                  + "\n")
+    errs2 = fault_section_errors(plan2)
+    expect(not _any(errs2, "中断"), f"正常结尾不报中断（实际 {errs2}）")
+    expect(errs2 == [], f"零报红（实际 {errs2}）")
+
+    print("\n回归：表头与数据行之间夹空行仍报「表头认不出」")
+    plan3 = _plan("## 故障策略\n\n"
+                  "| 编号 | 方式 | 目标 | 行为 |\n"
+                  "\n"
+                  "| --- | --- | --- | --- |\n"
+                  "| F1 | http timeout | a.example.com | 降级 |\n")
+    errs3 = fault_section_errors(plan3)
+    expect(_any(errs3, "表头"), f"报的是表头那条（实际 {errs3}）")
 
 
 def test_residual_keywords_are_case_insensitive() -> None:
@@ -409,6 +442,7 @@ def main() -> int:
     test_unrecognizable_header_is_its_own_error()
     test_separator_after_data_row_does_not_silently_drop()
     test_blank_line_separates_two_tables()
+    test_blank_line_between_data_rows_is_reported()
     test_residual_keywords_are_case_insensitive()
     test_placeholder_rows_are_not_data()
     test_section_inside_code_fence_is_ignored()

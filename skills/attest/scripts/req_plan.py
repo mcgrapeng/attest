@@ -1035,12 +1035,12 @@ class FaultRow:
     residual: str = ""
 
 
-def _fault_section_lines(plan: Plan) -> list[str] | None:
-    """故障策略节的正文行；没有这一节返回 None。代码围栏里的示例不算。
+def _fault_section_lines(plan: Plan) -> list[tuple[int, str]] | None:
+    """故障策略节的正文行 `[(计划里的行号, 文本)]`；没有这一节返回 None。
 
-    只认**节标题**（`##` 开头）—— 一级标题是文档标题（`req_plan new` 写的
-    `# 测试计划：{feature}`），功能名里带「故障 / robust」就会把整份文档
-    当成这一节读进来。
+    代码围栏里的示例不算。只认**节标题**（`##` 开头）—— 一级标题是文档标题
+    （`req_plan new` 写的 `# 测试计划：{feature}`），功能名里带「故障 / robust」
+    就会把整份文档当成这一节读进来。带行号是为了报红时能点名是哪一行。
     """
     lines = plan.text.splitlines()
     in_fence = False
@@ -1057,9 +1057,10 @@ def _fault_section_lines(plan: Plan) -> list[str] | None:
     if start is None:
         return None
     level = len(lines[start]) - len(lines[start].lstrip("#"))
-    body: list[str] = []
+    body: list[tuple[int, str]] = []
     in_fence = False
-    for ln in lines[start + 1:]:
+    for i in range(start + 1, len(lines)):
+        ln = lines[i]
         if ln.lstrip().startswith("```"):
             in_fence = not in_fence
             continue
@@ -1067,7 +1068,7 @@ def _fault_section_lines(plan: Plan) -> list[str] | None:
             continue
         if ln.startswith("#") and len(ln) - len(ln.lstrip("#")) <= level:
             break                       # 同级或更高级的标题 ⇒ 换节了
-        body.append(ln)
+        body.append((i + 1, ln))        # 行号按计划文件里的 1-based 行号
     return body
 
 
@@ -1078,37 +1079,50 @@ def _fault_sep_row(ln: str) -> bool:
                            for c in m.group(1).split("|"))
 
 
-def _fault_table(plan: Plan) -> tuple[list[str], list[list[str]]]:
-    """这一节里那张表：(表头格, 数据行)。占位行与分隔行不算数据。
+def _fault_table(
+    plan: Plan,
+) -> tuple[list[str], list[list[str]], tuple[int, int] | None]:
+    """这一节里那张表：(表头格, 数据行, 中断信息)。占位行与分隔行不算数据。
 
     **第一行紧接着的那一行**是分隔行 ⇒ 第一行是表头；否则没有表头，所有行
     都是数据行（手写表漏了表头）—— 这两种得分开，否则「漏了表头」会被误报
     成「没数据行」。空行与散文都终止这张表，两张表不合并。
+
+    中断信息 = `(中断处的行号, 之后没被解析的表格行数)`，只在真的丢行时给出：
+    表格终止后同一节里**后面还有表格行**⇒ 那些行会被静默忽略，必须报红
+    （`fault_section_errors` 用它）。空行是节内容的自然结尾（后面没有表格行）
+    ⇒ `None`。
     """
     body = _fault_section_lines(plan)
     if body is None:
-        return [], []
+        return [], [], None
     rows: list[list[str]] = []
     has_header = False
-    for i, ln in enumerate(body):
+    break_at: int | None = None
+    dropped = 0
+    for i, (lineno, ln) in enumerate(body):
         m = _ROW_RE.match(ln)
         if not m:
-            if rows:
-                break                   # 空行或散文 ⇒ 这张表结束
+            if rows and break_at is None:
+                break_at = lineno         # 空行或散文 ⇒ 这张表结束
             continue
         cells = [c.strip() for c in m.group(1).split("|")]
         if all(set(c) <= set("-: =") for c in cells):
             continue                   # 分隔行 / 全空行
         if any("<待填" in c or "待填" in c for c in cells):
             continue                   # 模板占位行不是数据
+        if break_at is not None:
+            dropped += 1               # 中断之后的表格行：数出来报红，不解析
+            continue
         if not rows:
-            has_header = (i + 1 < len(body) and _fault_sep_row(body[i + 1]))
+            has_header = (i + 1 < len(body) and _fault_sep_row(body[i + 1][1]))
         rows.append(cells)
     if not rows:
-        return [], []
+        return [], [], None
+    trunc = (break_at, dropped) if break_at is not None and dropped else None
     if has_header:
-        return rows[0], rows[1:]
-    return [], rows
+        return rows[0], rows[1:], trunc
+    return [], rows, trunc
 
 
 def _fault_columns(header: list[str]) -> dict[str, int]:
@@ -1151,7 +1165,7 @@ def parse_fault_rows(plan: Plan) -> list[FaultRow]:
     没有这一节、或表头认不出必需列 ⇒ 空列表（认不出列就产不出行，产出
     半截行只会让下游把「列写错了」误报成一堆「列为空」）。
     """
-    header, rows = _fault_table(plan)
+    header, rows, _ = _fault_table(plan)
     cols = _fault_columns(header)
     if not all(c in cols for c in _FAULT_REQUIRED):
         return []
@@ -1184,17 +1198,29 @@ def fault_section_errors(plan: Plan) -> list[str]:
     """
     if _fault_section_lines(plan) is None:
         return []
-    header, data_rows = _fault_table(plan)
+    header, data_rows, trunc = _fault_table(plan)
+    errors: list[str] = []
+    if trunc is not None:
+        # 表格在空行/散文处终止后，同一节里后面还有表格行 ⇒ 那些行会被静默
+        # 忽略，必须报出来（否则行会消失而计划报绿）。
+        line, dropped = trunc
+        errors.append(f"故障策略：表格在第 {line} 行处中断，后面还有 {dropped} 行"
+                      f"表格内容没被解析（本节只解析出 {len(data_rows)} 行数据行）"
+                      f" —— 空行或散文会终止表格，两张表不合并；"
+                      f"删掉中断处之后的表格行，或删掉空行让它们合成一张表")
     if not data_rows:
-        return ["故障策略：写了节但没数据行 —— 按 "
-                f"`{_FAULT_HEADER_HINT}` 补数据行"]
+        # 后面还有表格行时，「没数据行」是中断的果、不是因 —— 只报中断那条
+        if trunc is None:
+            errors.append("故障策略：写了节但没数据行 —— 按 "
+                          f"`{_FAULT_HEADER_HINT}` 补数据行")
+        return errors
     missing = [c for c in _FAULT_REQUIRED if c not in _fault_columns(header)]
     if missing:
-        return ["故障策略：表头认不出必需列"
-                f"（缺 {'、'.join(_FAULT_COL_LABEL[c] for c in missing)}）"
-                f" —— 列按列名认，改列名或补上表头：`{_FAULT_HEADER_HINT}`"]
+        errors.append("故障策略：表头认不出必需列"
+                      f"（缺 {'、'.join(_FAULT_COL_LABEL[c] for c in missing)}）"
+                      f" —— 列按列名认，改列名或补上表头：`{_FAULT_HEADER_HINT}`")
+        return errors
     rows = parse_fault_rows(plan)
-    errors: list[str] = []
     seen: set[str] = set()
     for r in rows:
         label = f"故障策略：故障点 {r.id}" if r.id else "故障策略：id 为空的行"

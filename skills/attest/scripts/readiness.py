@@ -1352,17 +1352,32 @@ def _residual_where(residual: str) -> str | None:
     return f" WHERE {col} IN ({vals})" if vals else None
 
 
-def _residual_rows(url: str, tables: dict[str, str]) -> dict[str, int] | None:
-    """按残留判定逐表查行数 ⇒ {表名: 行数}；查不了返回 `None`（不猜）。
+def _residual_key(table: str, residual: str) -> str:
+    """（表, 残留判定）复合键。
 
-    **按表给，不求和** —— 求和是有损的：表 A 多 2 行、表 B 少 2 行时和不变，
-    `count` 残留判定会误判为通过（静默假绿）。任何一张表查不了就整体 `None`：
+    两个故障点可以声明**同一张表但不同的残留判定**（`F1 | orders | count` 与
+    `F2 | orders | column:status=pending`）。按表名做键会让后一行把前一行挤掉 ——
+    5.5 随后拿同一个数去描述两条声明，证据文本陈述了工具没测过的东西。
+    """
+    return f"{table}|{residual or 'count'}"
+
+
+def _residual_rows(url: str, tables) -> dict[str, int] | None:
+    """按残留判定逐表查行数 ⇒ {（表, 判定）复合键: 行数}；查不了返回 `None`（不猜）。
+
+    `tables` 收 `{表名: 残留判定}` 或 `[(表名, 残留判定), …]` —— 后者能表达
+    「同一张表、两种判定」，那正是两个故障点各自要被测到的情况。
+
+    **按（表, 判定）给，不求和** —— 求和是有损的：表 A 多 2 行、表 B 少 2 行时和
+    不变，`count` 残留判定会误判为通过（静默假绿）。任何一项查不了就整体 `None`：
     给一半的数会让人以为没漂。
     """
     if not url or not tables or not shutil.which("psql") or not pg_env(url):
         return None
+    pairs = (sorted(dict(tables).items()) if isinstance(tables, dict)
+             else sorted(set(tables)))
     out: dict[str, int] = {}
-    for table, residual in sorted(tables.items()):
+    for table, residual in pairs:
         # 查询与解析整体包住：psql 的输出解码失败（UnicodeDecodeError）之类的异常
         # 不许逃出车道 —— 查不了就是 `None`，不是把调用方炸掉。
         try:
@@ -1373,7 +1388,7 @@ def _residual_rows(url: str, tables: dict[str, str]) -> dict[str, int] | None:
             rows = _psql(url, f"SELECT count(*) FROM {name}{where};")
             if not rows:
                 return None
-            out[table] = int(rows[0].strip())
+            out[_residual_key(table, residual)] = int(rows[0].strip())
         except Exception:
             return None
     return out
@@ -1382,7 +1397,7 @@ def _residual_rows(url: str, tables: dict[str, str]) -> dict[str, int] | None:
 def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
                    timeout: int = 600,
                    plan: Plan | None = None,
-                   tables: dict[str, str] | None = None,
+                   tables=None,
                    db_env_var: str = "DATABASE_URL") -> FaultLaneResult:
     """跑一遍无注入基线，再逐个故障点各注入一次（一次只注入一个）。
 
@@ -1392,10 +1407,11 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
     变成不可见。`specs` 为空时用计划编译出来的规格。**这道闸门在基线之前**：一份有
     报红的计划不该白跑一整遍测试。
 
-    `tables`（表名 → 残留判定）给了就在基线之前与每个故障点跑完之后各查一次行数，
-    **按表给**（`{表名: 行数}`，不求和 —— 求和会把「A 多 2 行、B 少 2 行」藏掉）；
-    连接串取**测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查
-    schema 用的，可能是另一个库）。
+    `tables`（`{表名: 残留判定}` 或 `[(表名, 残留判定), …]`）给了就在基线之前与每个
+    故障点跑完之后各查一次行数，**按（表, 判定）给**（复合键，不求和 —— 求和会把
+    「A 多 2 行、B 少 2 行」藏掉；同一个表名配两种判定时也各自测一次）；连接串取
+    **测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查 schema
+    用的，可能是另一个库）。
     """
     import tempfile
     got = aggregate_test_command(m, root)
@@ -1515,13 +1531,23 @@ def _cov_path_match(key: str, rel: str) -> bool:
     return rel.endswith("/" + key) or key.endswith("/" + rel)
 
 
-def _uncovered_of(cov: dict, rel: str) -> set[int] | None:
-    """该文件的未覆盖行；**拿不到就是 None**（不得当成「没有未覆盖行」）。"""
-    hits = [v for k, v in cov.items()
-            if k != "__all__" and _cov_path_match(k, rel)]
-    if len(hits) != 1 or "uncovered" not in hits[0]:
+def _uncovered_of(cov: dict, rel: str, files: list[str]) -> set[int] | None:
+    """该文件的未覆盖行；**拿不到就是 None**（不得当成「没有未覆盖行」）。
+
+    覆盖率键必须**唯一**对上 `files` 里的一个源文件：`src/a/app.py` 与
+    `lib/app.py` 共用一个 `app.py` 键时，只命中一条也会让 `len(hits) == 1`
+    成立 —— 拿其中一个的未覆盖行去判另一个的块，等于把缺口告警静默丢掉。
+    """
+    keys = [k for k in cov if k != "__all__" and _cov_path_match(k, rel)]
+    if len(keys) != 1:
         return None
-    return set(hits[0]["uncovered"])
+    key = keys[0]
+    if sum(1 for f in files if _cov_path_match(key, f)) != 1:
+        return None                    # 键在源文件之间有歧义 ⇒ 判不了
+    rec = cov[key]
+    if "uncovered" not in rec:
+        return None
+    return set(rec["uncovered"])
 
 
 def _block_text(root: Path, b) -> str:
@@ -1545,8 +1571,8 @@ def check_error_blocks(m: Module, root: Path,
     """
     k1, t1 = "error_paths_unexercised", "错误路径从未被测试触达"
     k2, t2 = "error_handling_unobservable", "错误处理缺可观测性"
-    an = extract_error_blocks(root, module_source_files(m.root, [m.path]),
-                              prefer=prefer)
+    files = module_source_files(m.root, [m.path])
+    an = extract_error_blocks(root, files, prefer=prefer)
     if an.level != "L3":
         why = (f"推导等级 {an.level}（{an.note}）—— 块范围不可信，"
                f"判未实测、不报位置（缺能力绝不静默报绿）")
@@ -1561,7 +1587,7 @@ def check_error_blocks(m: Module, root: Path,
     unexercised: list = []
     no_data: list = []
     for b in an.blocks:
-        unc = _uncovered_of(merged, b.file)
+        unc = _uncovered_of(merged, b.file, files)
         if unc is None:
             no_data.append(b)
             continue
@@ -1790,12 +1816,15 @@ def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
             unknown.append(f"{row.id}：故障没注入成功 ⇒ 没有「故障后」状态可查")
             continue
         before, after = run.rows_before, run.rows_after
+        # 按（表, 判定）读 —— 同一张表被两个故障点用不同判定声明时，两次测量都要留住。
+        # 变量名不能叫 `key`：上面 `key, title = "no_half_state", …` 会被它盖掉。
+        rkey = _residual_key(row.table, row.residual)
         if (before is None or after is None
-                or row.table not in before or row.table not in after):
+                or rkey not in before or rkey not in after):
             unknown.append(f"{row.id}：表 {row.table} 的行数查不到（{db_note}；"
                            f"没连上库、没装 psql 或表不存在）")
             continue
-        b, a = before[row.table], after[row.table]
+        b, a = before[rkey], after[rkey]
         # R32：两种残留判定**同口径** —— 注入后不得超过注入前。`column:` 要求「零
         # 命中」会让注入前本来就有中间态行的仓库拿到永久阻塞项，而那些行不是这次
         # 故障造成的；这条判据问的是「故障有没有造出半成品状态」。
@@ -1809,7 +1838,9 @@ def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
     if bad:
         return Check(key, title, "fail",
                      f"{len(bad)}/{len(declared)} 个故障点留下了半成品状态（{db_note}）",
-                     bad + unknown, "修事务边界或加幂等",
+                     # 判错的排前面，判对与判不了的照样列出 —— 每个故障点的证据都要
+                     # 说清它自己量的是什么，报红时别把别的点藏起来。
+                     bad + ok + unknown, "修事务边界或加幂等",
                      evidence_kind="executed")
     if ok and not unknown:
         return Check(key, title, "pass",
@@ -1829,7 +1860,9 @@ def _fault_report_section(lane: FaultLaneResult | None) -> None:
     if lane is None or not lane.runs:
         return
     print("── 故障注入（一次只注入一个故障点） " + "─" * 14)
-    print(f"  基线（无注入）：{lane.baseline_detail}")
+    # `baseline_detail` 自己就以「基线（无注入）：」开头（run_fault_lane 构造的）——
+    # 这里不能再前置一次，否则真实输出是「基线（无注入）：基线（无注入）：…」。
+    print(f"  {lane.baseline_detail}")
     for r in lane.runs:
         print(f"  · {r.fault_id} — 注入：{'生效' if r.injected else '未生效'}"
               f"｜测试：{'仍绿' if r.green else '变红'}"
@@ -5131,8 +5164,10 @@ def run_readiness(args) -> int:
     if getattr(args, "fault_lane", False) and fault_section:
         fault_lane = run_fault_lane(
             m, root, [], plan=dpe_plan,
-            tables={r.table: r.residual for r in fault_rows
-                    if r.table and r.residual} or None)
+            # 列表而不是 dict：两个故障点可以声明同一张表但不同的残留判定，
+            # dict 会让后一行把前一行挤掉（5.5 随后拿同一个数描述两条声明）。
+            tables=[(r.table, r.residual) for r in fault_rows
+                    if r.table and r.residual] or None)
     checks.extend([
         *check_error_blocks(m, root, cov, itest_cov,
                             prefer=getattr(args, "analysis_backend", "auto")),

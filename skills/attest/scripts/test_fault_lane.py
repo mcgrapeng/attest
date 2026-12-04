@@ -447,13 +447,15 @@ def test_python_lane_never_reports_false_green() -> None:
 
 
 def test_rows_are_per_table_not_summed() -> None:
-    """R27：注入前后行数按表给，不求和；每个 run 拿自己的拷贝。
+    """R27：注入前后行数按（表, 残留判定）给，不求和；每个 run 拿自己的拷贝。
 
     求和是有损的 —— 表 a 多 2 行、表 b 少 2 行时和不变，`count` 残留判定会误判为通过。
+    键是复合的 `表|判定`：两个故障点可以声明同一张表但不同的残留判定，按表名做键会让
+    后一行把前一行挤掉。
     `shutil.which` 与 `_psql` 一起 stub 掉：没有 psql 的机器上这条用例照样跑（否则它
     既不执行也够不着按表那条路径）。
     """
-    print("\n#11 注入前后行数按表给（不是求和 —— a 多 2 行、b 少 2 行时和不变）")
+    print("\n#11 注入前后行数按（表, 判定）给（不是求和 —— a 多 2 行、b 少 2 行时和不变）")
     root = make_repo()
     # 基线前 / 第一个故障点后 / 第二个故障点后
     seq = {"a": ["3", "5", "5"], "b": ["7", "5", "5"]}
@@ -487,21 +489,26 @@ def test_rows_are_per_table_not_summed() -> None:
         expect(False, f"应当有两个 run（实际 {len(res.runs)}）")
         return
     first, second = res.runs
-    expect(first.rows_before == {"a": 3, "b": 7},
-           f"注入前按表给（实际 {first.rows_before}）")
-    expect(first.rows_after == {"a": 5, "b": 5},
-           f"注入后按表给（实际 {first.rows_after}）")
+    expect(first.rows_before == {"a|count": 3, "b|count": 7},
+           f"注入前按（表, 判定）给（实际 {first.rows_before}）")
+    expect(first.rows_after == {"a|count": 5, "b|count": 5},
+           f"注入后按（表, 判定）给（实际 {first.rows_after}）")
     expect(first.rows_before != first.rows_after,
            "按表给才看得见变化（求和两边都是 10 —— 这正是求和会藏掉的情况）")
-    expect(second.rows_before == {"a": 3, "b": 7},
+    expect(second.rows_before == {"a|count": 3, "b|count": 7},
            f"第二个 run 的注入前也是同一份内容（实际 {second.rows_before}）")
     expect(first.rows_before is not second.rows_before,
            "每个 run 拿自己的 dict 拷贝（共享同一个对象的话改一个会改到全部）")
-    first.rows_before["a"] = 999
-    expect(second.rows_before == {"a": 3, "b": 7},
+    first.rows_before["a|count"] = 999
+    expect(second.rows_before == {"a|count": 3, "b|count": 7},
            f"改一个 run 的映射不影响另一个（实际 {second.rows_before}）")
     expect('FROM "a"' in " ".join(calls) and 'FROM "b"' in " ".join(calls),
            f"SQL 按表名查、表名带引号转义（实际 {calls}）")
+    expect(R._residual_key("orders", "column:status=pending")
+           == "orders|column:status=pending",
+           "复合键把表名与残留判定拼在一起")
+    expect(R._residual_key("orders", "") == "orders|count",
+           "残留判定为空时按 count 归一（与 _residual_where 同口径）")
 
 
 def test_timeout_kills_whole_process_group() -> None:

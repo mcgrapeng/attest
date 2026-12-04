@@ -297,7 +297,7 @@ the same run in English:
 | **Static signal** | Criteria read out of the source; they can never carry a pass on their own |
 | **Not measured** | Criteria it could not measure, each with the missing precondition named |
 | **Not judged** | The eight things this tool refuses to judge, by design |
-| Verdict | `0 blocking · 1 awaiting human review · 18 with no signal · 1 measured pass (plus 6 static signals)` |
+| Verdict | `0 blocking · 1 awaiting human review · 18 with no signal · 1 measured pass (plus 6 static signals) · 0 fault points · 0 unasserted faults` |
 
 Look at the verdict line: **18 items with no signal**, not "18 passed". A criterion
 that was not measured is reported as *not measured*. The rule behind that line is
@@ -306,7 +306,11 @@ be measured at all** is what makes attest exit `1`. This run had neither, so it
 ended with exit code `0`. The counters in that line overlap: the item awaiting
 human review is also one of the static signals, so they do not add up to the
 number of criteria. Without that overlap it is 1 measured pass + 18 with no
-signal + 6 static signals.
+signal + 6 static signals. A second overlap appears once a plan declares faults:
+if *dependency failure is tolerated* is only partially injected it is a warning
+that was measured, so it counts as awaiting human review while being neither a
+measured pass nor a static signal — on such a run the three-way split adds up to
+24, not 25.
 
 `--json` gives the same thing machine-readably (checks + verdict counters).
 `--dry-run` lists the repo scripts that *would* run, and executes nothing.

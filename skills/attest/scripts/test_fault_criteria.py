@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """回归测试：五条健壮性判据（规格 §5）+ 报告子块 + 结论行计数 + 退出码语义。
 
-盯十件事：
+盯十一件事：
 
 1. 五条判据都在，名字逐字对，前两条 `static`、后三条 `executed`。
 2. 两条静态判据**永不 fail** —— 有缺口时是 `warn`，缺数据/缺能力时是 `untested`。
 3. **R12**：没有 `uncovered` 键的覆盖率记录必须判 `untested`，不得当成「都触达了」；
-   pytest-cov 车道与 itest 合并两处都要给出这个键。
+   pytest-cov 车道（行为级：造一份假 cov.json 走真实解析路径）与 itest 合并两处都要
+   给出这个键。
 4. **R29**：读 `FaultLaneResult` 先看 `setup_error` —— 有报红的计划不跑基线，
    `baseline_green` 恒为 False，不能误读成「基线红」。
 5. 5.3 归因严格按「基线绿 + 注入后红」判，不看失败文本。
@@ -14,9 +15,14 @@
    是**阻塞项**，不是未实测。
 7. `unsupported` 是未实测（工具能力边界），不是阻塞；**部分** unsupported 时整条
    5.3 降为 `warn`（R33）—— 部分没测到不能报 `pass`。
-8. 5.5 读 `rows_before` / `rows_after` 的**按表 dict**（R27），`detail` 写明查哪个库；
-   `count` 与 `column:` 两种残留判定**同口径**（注入后不得超过注入前，R32）。
-9. 判据表 25 条，中英名与代码打印的逐字一致；两条静态判据的证据不截断。
+8. 5.5 读 `rows_before` / `rows_after` 的**（表, 判定）复合键 dict**（R27），
+   `detail` 写明查哪个库；`count` 与 `column:` 两种残留判定**同口径**（注入后不得
+   超过注入前，R32）。
+9. **同一张表被两个故障点用不同判定声明时各自测一次** —— 按表名做键会让后一行把
+   前一行挤掉，5.5 随后拿同一个数描述两条声明（假通过或凭空阻塞）。
+10. 覆盖率键在两个源文件之间有歧义（`src/a/app.py` 与 `lib/app.py` 共用 `app.py`）
+    时判不了，不拿错文件的未覆盖行去判。
+11. 判据表 25 条，中英名与代码打印的逐字一致；两条静态判据的证据不截断。
 
     python3 skills/attest/scripts/test_fault_criteria.py
 """
@@ -39,6 +45,7 @@ SKILL_DIR = ROOT / "skills" / "attest"
 sys.path.insert(0, str(HERE))
 
 import readiness as R  # noqa: E402
+from fault_inject import FaultSpec  # noqa: E402
 from req_plan import parse_fault_rows, parse_plan  # noqa: E402
 
 FAILURES: list[str] = []
@@ -168,8 +175,8 @@ def test_five_criteria_names_and_kinds() -> None:
     rows = parse_fault_rows(plan)
     lane = lane_of(
         run_of("F1", asserted=True,
-               rows_before={"refresh_token": 3},
-               rows_after={"refresh_token": 3}),
+               rows_before={"refresh_token|count": 3},
+               rows_after={"refresh_token|count": 3}),
         run_of("F2", asserted=False))
     c3 = R.check_fault_tolerated(lane, section=True)
     c4 = R.check_fault_asserted(lane, rows, section=True)
@@ -230,10 +237,39 @@ def test_static_criteria_untested_without_coverage() -> None:
 
 def test_coverage_producers_carry_uncovered() -> None:
     print("\n#3 R12：每条覆盖率生产者都要给 `uncovered`")
-    src = (HERE / "readiness.py").read_text(encoding="utf-8")
-    body = src.split("def run_python_coverage(", 1)[1].split("\ndef ", 1)[0]
-    expect('"uncovered": set(missing)' in body,
-           "pytest-cov 那条 Python 车道自己给 `uncovered`（不经过 _merge_coverage）")
+    # R12(1)：**行为级**，不是源码字符串匹配 —— 造一份假的 cov.json，走一遍
+    # `run_python_coverage` 的真实解析路径。`python_test_cmd` / `python_package_dir`
+    # / `subprocess.run` 三个一起 stub：本机没有可跑的 pytest-cov 环境，但这条车道
+    # 「读 cov.json 造记录」那段是真的在跑。
+    root = py_repo()
+    m = R.discover_module(root, "src")
+    written: dict[str, str] = {}
+
+    def fake_run(cmd, **kwargs):
+        path = next(a.split("json:", 1)[1] for a in cmd
+                    if a.startswith("--cov-report=json:"))
+        written["path"] = path
+        Path(path).write_text(json.dumps({"files": {
+            "src/app.py": {"summary": {"percent_covered": 50.0,
+                                       "num_branches": 0,
+                                       "covered_branches": 0},
+                           "missing_lines": [7, 8, 9]}}}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    old = (R.python_test_cmd, R.python_package_dir, R.subprocess.run)
+    R.python_test_cmd = lambda mod, rt: ("/usr/bin/pytest", ["tests"])
+    R.python_package_dir = lambda mod: root / "src"
+    R.subprocess.run = fake_run
+    try:
+        cov, _failed, _errors, _note = R.run_python_coverage(m, root, timeout=30)
+    finally:
+        R.python_test_cmd, R.python_package_dir, R.subprocess.run = old
+    rec = cov.get("src/app.py") or {}
+    expect(rec.get("uncovered") == {7, 8, 9},
+           f"pytest-cov 那条 Python 车道自己给 `uncovered`（实际 "
+           f"{rec.get('uncovered')!r}）")
+    expect(rec.get("_uncovered") == {7, 8, 9},
+           "输入键 `_uncovered` 仍在（`_merge_coverage` 吃的是它）")
     merged = R._merge_lane_coverage({"a.ts": cov_record({1, 2})},
                                     {"a.ts": cov_record({2, 3})})
     expect(merged["a.ts"].get("uncovered") == {2},
@@ -248,11 +284,34 @@ def test_coverage_producers_carry_uncovered() -> None:
            "只有 itest 车道有记录时原样带过来")
 
 
+def test_ambiguous_coverage_key_is_not_measured() -> None:
+    print("\n#4 覆盖率键在两个源文件之间有歧义 ⇒ 判不了（不拿错文件的块去判）")
+    root = mkdtemp()
+    (root / "src" / "a").mkdir(parents=True)
+    (root / "src" / "b").mkdir(parents=True)
+    (root / "src" / "a" / "app.py").write_text(SRC, encoding="utf-8")
+    (root / "src" / "b" / "app.py").write_text(SRC, encoding="utf-8")
+    m = R.discover_module(root, "src")
+    # 覆盖率表里只有一个 `app.py` 键（node 的表给的是文件名）—— 两个源文件都命中它。
+    c1, _ = R.check_error_blocks(m, root, {"app.py": cov_record({7, 8, 9})})
+    expect(c1.status == "untested",
+           f"歧义时 5.1 判未实测，不拿错文件的未覆盖行去判（实际 {c1.status}）")
+    expect(c1.evidence == [] or "app.py" not in " ".join(c1.evidence),
+           "歧义时不报任何位置（报了就是错文件的位置）")
+    # 不歧义时照常判：两个文件各有一个精确的键 ⇒ 两边都判得了。
+    c2, _ = R.check_error_blocks(m, root, {
+        "src/a/app.py": cov_record({7, 8, 9}),
+        "src/b/app.py": cov_record(set())})
+    expect(c2.status == "warn" and "src/a/app.py:7-9" in " ".join(c2.evidence),
+           f"键唯一对上时照常报出位置（实际 {c2.status}："
+           f"{' '.join(c2.evidence)[:70]}）")
+
+
 # ---------------------------------------------------------------- 4 三条实测判据
 
 
 def test_no_fault_section_makes_measured_criteria_untested() -> None:
-    print("\n#4 计划里没有「故障策略」节 ⇒ 三条实测判据都是未实测")
+    print("\n#5 计划里没有「故障策略」节 ⇒ 三条实测判据都是未实测")
     plan = plan_of(PLAN_NO_SECTION)
     rows = parse_fault_rows(plan)
     expect(rows == [], "没有故障策略节时解析不出故障行")
@@ -265,7 +324,7 @@ def test_no_fault_section_makes_measured_criteria_untested() -> None:
 
 
 def test_injected_but_red_is_blocking() -> None:
-    print("\n#5 基线绿 + 注入后红 ⇒ 阻塞项（不看失败文本）")
+    print("\n#6 基线绿 + 注入后红 ⇒ 阻塞项（不看失败文本）")
     lane = lane_of(run_of("F1", green=False,
                           detail="注入生效（http timeout → 127.0.0.1）；故障下测试变红；"
                                  "失败用例（辅助信息，不作判定依据）：ECONNREFUSED"))
@@ -279,7 +338,7 @@ def test_injected_but_red_is_blocking() -> None:
 
 
 def test_spec_present_but_nothing_injected_is_blocking() -> None:
-    print("\n#6 提供了规格却一个故障都没注入成功 ⇒ 阻塞项，不是未实测")
+    print("\n#7 提供了规格却一个故障都没注入成功 ⇒ 阻塞项，不是未实测")
     lane = lane_of(run_of("F1", injected=False, asserted=False,
                           detail="未观测到注入事件（不能当作「没故障所以绿」）"))
     c = R.check_fault_tolerated(lane, section=True)
@@ -293,7 +352,7 @@ def test_spec_present_but_nothing_injected_is_blocking() -> None:
 
 
 def test_unsupported_is_untested_not_blocking() -> None:
-    print("\n#7 unsupported ⇒ 未实测（工具能力边界），不是阻塞")
+    print("\n#8 unsupported ⇒ 未实测（工具能力边界），不是阻塞")
     lane = lane_of(run_of("F1", injected=False, asserted=False,
                           unsupported="该依赖未被拦截：目标仓库只有 sqlite"))
     c = R.check_fault_tolerated(lane, section=True)
@@ -302,7 +361,7 @@ def test_unsupported_is_untested_not_blocking() -> None:
 
 
 def test_setup_error_wins_over_baseline_green() -> None:
-    print("\n#8 R29：先看 setup_error —— 有报红的计划不跑基线")
+    print("\n#9 R29：先看 setup_error —— 有报红的计划不跑基线")
     lane = lane_of(baseline_green=False, baseline_detail="",
                    setup_error="故障策略：故障点 F1：target 列不合法 —— target 为空")
     c = R.check_fault_tolerated(lane, section=True)
@@ -322,7 +381,7 @@ def test_setup_error_wins_over_baseline_green() -> None:
 
 
 def test_tolerated_without_assertion_is_warn() -> None:
-    print("\n#9 被容忍但无断言标记 ⇒ warn 并点名，不阻塞")
+    print("\n#10 被容忍但无断言标记 ⇒ warn 并点名，不阻塞")
     rows = parse_fault_rows(plan_of(PLAN))
     lane = lane_of(run_of("F1", asserted=False))
     c = R.check_fault_asserted(lane, rows, section=True)
@@ -339,21 +398,22 @@ def test_tolerated_without_assertion_is_warn() -> None:
 
 
 def test_no_half_state_reads_per_table_rows() -> None:
-    print("\n#10 5.5 读按表的 dict（R27）；count 残留按注入前后对比")
+    print("\n#11 5.5 读按（表, 判定）的复合键（R27）；count 残留按注入前后对比")
     rows = parse_fault_rows(plan_of(PLAN))
-    ok = lane_of(run_of("F1", rows_before={"refresh_token": 3},
-                        rows_after={"refresh_token": 3}))
+    ok = lane_of(run_of("F1", rows_before={"refresh_token|count": 3},
+                        rows_after={"refresh_token|count": 3}))
     c = R.check_no_half_state(ok, rows, section=True)
     expect(c.status == "pass" and "refresh_token" in " ".join(c.evidence),
            f"count 残留、行数没增加 ⇒ 通过（实际 {c.status}）")
-    grew = lane_of(run_of("F1", rows_before={"refresh_token": 3},
-                          rows_after={"refresh_token": 5}))
+    grew = lane_of(run_of("F1", rows_before={"refresh_token|count": 3},
+                          rows_after={"refresh_token|count": 5}))
     c2 = R.check_no_half_state(grew, rows, section=True)
     expect(c2.status == "fail" and "3 → 5" in " ".join(c2.evidence),
            f"count 残留、行数增加 ⇒ 阻塞项并给出行数（实际 {c2.status}）")
     # 多表：按计划声明的那张表读，不是求和 —— 表 A 多 2 行、表 B 少 2 行时和不变。
-    multi = lane_of(run_of("F1", rows_before={"refresh_token": 3, "audit": 9},
-                           rows_after={"refresh_token": 5, "audit": 7}))
+    multi = lane_of(run_of(
+        "F1", rows_before={"refresh_token|count": 3, "audit|count": 9},
+        rows_after={"refresh_token|count": 5, "audit|count": 7}))
     c3 = R.check_no_half_state(multi, rows, section=True)
     expect(c3.status == "fail",
            f"多表时只看声明的那张表，求和会把它藏掉（实际 {c3.status}）")
@@ -366,23 +426,101 @@ def test_no_half_state_reads_per_table_rows() -> None:
            f"没声明检查状态表 ⇒ 不适用（实际 {c7.status}）")
 
 
+def test_same_table_two_residuals_are_measured_separately() -> None:
+    print("\n#12 同一张表被两个故障点用不同判定声明 ⇒ 各自测一次（不塌缩）")
+    plan = plan_of(
+        "# 测试计划：fx\n\n## 故障策略\n\n"
+        "| 故障点 id | 注入方式 | target | 期望行为 | 需要断言 | 检查状态表 | 残留判定 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F1 | http timeout | 127.0.0.1 | 降级 | 否 | orders | count |\n"
+        "| F2 | http timeout | billing.internal | 降级 | 否 | orders "
+        "| column:status=pending |\n")
+    rows = parse_fault_rows(plan)
+    expect(len(rows) == 2 and rows[0].table == rows[1].table == "orders"
+           and rows[0].residual != rows[1].residual,
+           "计划允许两个故障点声明同一张表但不同判定")
+
+    # 车道侧：`tables` 收列表 —— 两条声明都要真的发 SQL，且各带自己的 WHERE。
+    # `_run_aggregate` 与 `aggregate_test_command` 一起 stub：这条用例要验的是
+    # 「行数怎么被查」，不是「测试怎么被跑」。
+    root = py_repo()
+    calls: list[str] = []
+    seq = ["10", "12", "0"]
+
+    def fake_psql(url: str, sql: str) -> list[str]:
+        calls.append(sql)
+        return [seq.pop(0) if seq else "0"]
+
+    def fake_which(name: str) -> str:
+        return "/usr/bin/psql" if name == "psql" else ""
+
+    m = R.discover_module(root, "src")
+    old = (R._psql, R.shutil.which, R._run_aggregate, R.aggregate_test_command)
+    old_url = os.environ.get("DATABASE_URL")
+    R._psql, R.shutil.which = fake_psql, fake_which
+    R.aggregate_test_command = lambda mod, rt: ("true", [])
+    R._run_aggregate = lambda ws, cmd, extra, env, timeout: (0, "")
+    os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
+    try:
+        lane = R.run_fault_lane(
+            m, root, [FaultSpec(id="F1", kind="http", mode="timeout",
+                                target="127.0.0.1")], timeout=60,
+            tables=[(r.table, r.residual) for r in rows])
+    finally:
+        (R._psql, R.shutil.which, R._run_aggregate,
+         R.aggregate_test_command) = old
+        if old_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = old_url
+    expect(lane.setup_error == "", f"车道没有 setup_error（{lane.setup_error[:60]}）")
+    if not lane.runs:
+        expect(False, "应当有 run")
+        return
+    before, after = lane.runs[0].rows_before, lane.runs[0].rows_after
+    expect(before is not None and after is not None
+           and set(before) == {"orders|count", "orders|column:status=pending"},
+           f"两个（表, 判定）键都在（实际 {before}）")
+    expect('WHERE "status" IN' in " ".join(calls)
+           and 'SELECT count(*) FROM "orders";' in " ".join(calls),
+           f"两条声明各发了一条自己的 SQL（实际 {calls}）")
+
+    # 判据侧：两条声明各自读自己的键，证据各自说清自己量的是什么。
+    lanes = lane_of(
+        run_of("F1", rows_before={"orders|count": 10, "orders|column:status=pending": 0},
+               rows_after={"orders|count": 12, "orders|column:status=pending": 0}),
+        run_of("F2", rows_before={"orders|count": 10, "orders|column:status=pending": 0},
+               rows_after={"orders|count": 12, "orders|column:status=pending": 0}))
+    c = R.check_no_half_state(lanes, rows, section=True)
+    ev = " ".join(c.evidence)
+    expect(c.status == "fail" and "F1：orders 行数 10 → 12" in ev,
+           f"F1 按 count 判定、行数增加 ⇒ 阻塞项（实际 {c.status}：{ev[:90]}）")
+    expect("F2：orders 命中残留判定 'column:status=pending' 的行数 0 → 0" in ev,
+           f"F2 按自己的判定读、量的是中间态行数（实际 {ev[:120]}）")
+    expect(c.status == "fail",
+           "同一张表上 F1 变红时，F2 的证据不会被 F1 的总行数污染")
+
+
 def test_column_residual_compares_before_and_after() -> None:
-    print("\n#11 R32：column: 残留与 count 同口径 —— 注入后不得超过注入前")
+    print("\n#13 R32：column: 残留与 count 同口径 —— 注入后不得超过注入前")
     rows = parse_fault_rows(plan_of(PLAN.replace("| count |",
                                                  "| column:status=pending |")))
-    same = lane_of(run_of("F1", rows_before={"refresh_token": 3},
-                          rows_after={"refresh_token": 3}))
+    same = lane_of(run_of("F1",
+                          rows_before={"refresh_token|column:status=pending": 3},
+                          rows_after={"refresh_token|column:status=pending": 3}))
     c1 = R.check_no_half_state(same, rows, section=True)
     expect(c1.status == "pass",
            f"注入前已有 3 行中间态、注入后仍是 3 行 ⇒ 通过（实际 {c1.status}）")
     expect("3 → 3" in " ".join(c1.evidence),
            f"evidence 给出前后行数（{' '.join(c1.evidence)[:70]}）")
-    fewer = lane_of(run_of("F1", rows_before={"refresh_token": 3},
-                           rows_after={"refresh_token": 1}))
+    fewer = lane_of(run_of("F1",
+                           rows_before={"refresh_token|column:status=pending": 3},
+                           rows_after={"refresh_token|column:status=pending": 1}))
     expect(R.check_no_half_state(fewer, rows, section=True).status == "pass",
            "注入后中间态行数减少 ⇒ 通过")
-    grew = lane_of(run_of("F1", rows_before={"refresh_token": 0},
-                          rows_after={"refresh_token": 2}))
+    grew = lane_of(run_of("F1",
+                          rows_before={"refresh_token|column:status=pending": 0},
+                          rows_after={"refresh_token|column:status=pending": 2}))
     c2 = R.check_no_half_state(grew, rows, section=True)
     expect(c2.status == "fail",
            f"注入前 0 行、注入后 2 行 ⇒ 仍是阻塞项（实际 {c2.status}）")
@@ -391,7 +529,7 @@ def test_column_residual_compares_before_and_after() -> None:
 
 
 def test_partial_injection_downgrades_to_warn() -> None:
-    print("\n#12 R33：只要有故障点没被注入，5.3 就降为 warn（不报 pass）")
+    print("\n#14 R33：只要有故障点没被注入，5.3 就降为 warn（不报 pass）")
     mixed = lane_of(run_of("F1"), run_of("F2"),
                     run_of("F3", injected=False, asserted=False,
                            unsupported="该依赖未被拦截：目标仓库只有 sqlite"))
@@ -427,7 +565,7 @@ def test_partial_injection_downgrades_to_warn() -> None:
 
 
 def test_static_evidence_not_truncated() -> None:
-    print("\n#13 两条静态判据的证据不截断（其余判据仍截到 6 条）")
+    print("\n#15 两条静态判据的证据不截断（其余判据仍截到 6 条）")
     many = [f"src/app.py:{i}-{i} except" for i in range(1, 13)]
     static = R.Check("error_paths_unexercised", "错误路径从未被测试触达",
                      "warn", "12 个块", many, evidence_kind="static")
@@ -442,7 +580,7 @@ def test_static_evidence_not_truncated() -> None:
 
 
 def test_report_sub_block_and_counts() -> None:
-    print("\n#14 报告子块逐点列注入方式与断言标记")
+    print("\n#16 报告子块逐点列注入方式与断言标记")
     lane = lane_of(run_of("F1", asserted=True),
                    run_of("F2", injected=False, asserted=False,
                           unsupported="该依赖未被拦截：目标仓库只有 sqlite"))
@@ -466,7 +604,7 @@ def test_report_sub_block_and_counts() -> None:
 
 
 def test_criteria_table_count_is_25() -> None:
-    print("\n#15 判据表 20 → 25，中英名与代码打印的逐字一致")
+    print("\n#17 判据表 20 → 25，中英名与代码打印的逐字一致")
     out = subprocess.run(
         [sys.executable, str(HERE / "readiness.py"), "src",
          "--repo", str(ROOT / "fixtures" / "ts-colocated"), "--json"],
@@ -504,7 +642,7 @@ def test_criteria_table_count_is_25() -> None:
 
 
 def test_end_to_end_lane_and_exit_code() -> None:
-    print("\n#16 端到端：真跑一次故障车道，报告子块与结论行计数都对")
+    print("\n#18 端到端：真跑一次故障车道，报告子块与结论行计数都对")
     if not shutil.which("node"):
         print("  跳过（本机没有 node）")
         return
@@ -579,6 +717,7 @@ def main() -> int:
     for fn in (test_five_criteria_names_and_kinds,
                test_static_criteria_untested_without_coverage,
                test_coverage_producers_carry_uncovered,
+               test_ambiguous_coverage_key_is_not_measured,
                test_no_fault_section_makes_measured_criteria_untested,
                test_injected_but_red_is_blocking,
                test_spec_present_but_nothing_injected_is_blocking,
@@ -586,6 +725,7 @@ def main() -> int:
                test_setup_error_wins_over_baseline_green,
                test_tolerated_without_assertion_is_warn,
                test_no_half_state_reads_per_table_rows,
+               test_same_table_two_residuals_are_measured_separately,
                test_column_residual_compares_before_and_after,
                test_partial_injection_downgrades_to_warn,
                test_static_evidence_not_truncated,

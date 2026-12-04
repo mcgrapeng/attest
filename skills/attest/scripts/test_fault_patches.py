@@ -85,12 +85,23 @@ def spec_of(fid: str, kind: str, mode: str, target: str, after: int = 0) -> str:
                                 target=target, after=after)])
 
 
+def _as_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
 def run_node(script: Path, *, spec: str | None, log: Path | None,
-             args: tuple[str, ...] = (), timeout: float = 20.0
+             args: tuple[str, ...] = (), timeout: float = 20.0,
+             cwd: Path | None = None, pre_require: Path | None = None
              ) -> tuple[subprocess.CompletedProcess, float]:
     env = dict(os.environ)
     env.pop("NODE_OPTIONS", None)
-    env["NODE_OPTIONS"] = f'--require "{node_patch_path()}"'
+    # pre_require 排在补丁前面 —— 用来模拟「Node 没有全局 fetch」这类环境差异。
+    requires = [pre_require, node_patch_path()]
+    env["NODE_OPTIONS"] = " ".join(f'--require "{p}"' for p in requires if p)
     if spec is None:
         env.pop(ENV_SPEC, None)
     else:
@@ -105,11 +116,13 @@ def run_node(script: Path, *, spec: str | None, log: Path | None,
     try:
         proc = subprocess.run(["node", str(script), *args], capture_output=True,
                               text=True, encoding="utf-8", env=env,
-                              cwd=str(REPO), timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # 宿主挂住（补丁没拦住、请求真的挂着）也要走断言失败，不许把异常抛出去。
-        proc = subprocess.CompletedProcess(args=["node"], returncode=-1, stdout="",
-                                           stderr=f"TIMEOUT after {timeout}s")
+                              cwd=str(cwd or REPO), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # 宿主挂住（补丁没拦住、请求真的挂着）也要走断言失败，不许把异常抛出去；
+        # 已经捕获的输出必须留着 —— 挂住的用例正是最难查的那种失败。
+        proc = subprocess.CompletedProcess(
+            args=["node"], returncode=-1,
+            stdout=_as_text(exc.stdout), stderr=_as_text(exc.stderr) or f"TIMEOUT after {timeout}s")
     return proc, time.monotonic() - started
 
 
@@ -178,12 +191,83 @@ req.on('error', (e) => { console.log('ERR:' + (e.code || e.message)); process.ex
 req.end();
 """
 
+SCRIPT_HTTP_REQUEST_SIGNAL = """
+const http = require('http');
+const req = http.request(process.argv[2], { signal: AbortSignal.timeout(800) }, (res) => {
+  console.log('STATUS:' + res.statusCode);
+  res.resume();
+});
+req.on('error', (e) => {
+  console.log('ERR:' + (e.name || '') + ':' + (e.code || ''));
+  process.exitCode = 8;
+});
+req.end();
+"""
+
+SCRIPT_HTTP_REQUEST_SETTIMEOUT = """
+const http = require('http');
+const req = http.request(process.argv[2], (res) => {
+  console.log('STATUS:' + res.statusCode);
+  res.resume();
+});
+req.setTimeout(5000, () => { console.log('TIMEOUT-EVENT'); });
+req.on('error', (e) => { console.log('ERR:' + (e.code || e.message)); process.exitCode = 4; });
+req.end();
+"""
+
+SCRIPT_FETCH_REQUEST_SIGNAL = """
+const url = process.argv[2];
+(async () => {
+  try {
+    const res = await fetch(new Request(url, { signal: AbortSignal.timeout(800) }));
+    console.log('STATUS:' + res.status);
+  } catch (e) {
+    console.log('ERR:' + ((e && e.name) || 'Error'));
+    process.exitCode = 9;
+  }
+})();
+"""
+
 SCRIPT_NET_CONNECT = """
 const net = require('net');
 const s = net.connect(Number(process.argv[2]), '127.0.0.1');
 s.on('error', (e) => { console.log('ERR:' + (e.code || e.message)); process.exitCode = 5; });
 s.on('connect', () => { console.log('CONNECTED'); });
 """
+
+SCRIPT_PG = """
+const { Client, Pool } = require('pg');
+const port = Number(process.argv[2]);
+new Client({ port }).query('SELECT 1', (err) => {
+  console.log('CLIENT:' + (err ? 'ERR:' + err.code : 'OK'));
+});
+new Pool({ port }).query('SELECT 2').then(
+  () => console.log('POOL:OK'),
+  (err) => console.log('POOL:ERR:' + err.code),
+);
+"""
+
+#: 假 pg —— 只为把 query_failed 的**注入**路径测到（本机没装真 pg）。
+FAKE_PG = """
+'use strict';
+class Client {
+  constructor(opts) { this.connectionParameters = Object.assign({ port: 5432 }, opts); }
+  query(text, cb) {
+    if (typeof cb === 'function') { process.nextTick(cb, null, { rows: [] }); return; }
+    return Promise.resolve({ rows: [] });
+  }
+}
+class Pool {
+  constructor(opts) { this.options = Object.assign({ port: 5432 }, opts); }
+  query(text, cb) {
+    if (typeof cb === 'function') { process.nextTick(cb, null, { rows: [] }); return; }
+    return Promise.resolve({ rows: [] });
+  }
+}
+module.exports = { Client, Pool };
+"""
+
+SCRIPT_NO_FETCH = "delete globalThis.fetch;\n"
 
 SCRIPT_WRITE = """
 const fs = require('fs');
@@ -288,6 +372,125 @@ def test_node_patch_http_reset(url: str) -> None:
     expect("ERR:" in proc.stdout, f"fetch 抛错（{proc.stdout.strip()!r}）")
     expect(parsed.injected == {"F3"}, f"injected == {{F3}}（实际 {parsed.injected}）")
     expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_timeout_respects_request_signal(url: str) -> None:
+    print("\nhttp timeout + http.request(url, {signal})：宿主的 abort 必须被尊重")
+    log = STATE / "http-request-signal.jsonl"
+    script = write_script("http-request-signal.js", SCRIPT_HTTP_REQUEST_SIGNAL)
+    proc, elapsed = run_node(script, spec=spec_of("F10", "http", "timeout", "127.0.0.1"),
+                             log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("ERR:AbortError:ABORT_ERR" in proc.stdout,
+           f"请求以 AbortError 结束（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 8, f"宿主正常收尾（退出码 {proc.returncode}）")
+    expect(elapsed < 3.0, f"没有把宿主挂住（实际 {elapsed:.2f}s）")
+    expect(parsed.injected == {"F10"}, f"injected == {{F10}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_timeout_respects_request_object_signal(url: str) -> None:
+    print("\nhttp timeout + fetch(new Request(url, {signal}))：Request 带的 signal 也要读")
+    log = STATE / "fetch-request-signal.jsonl"
+    script = write_script("fetch-request-signal.js", SCRIPT_FETCH_REQUEST_SIGNAL)
+    proc, elapsed = run_node(script, spec=spec_of("F11", "http", "timeout", "127.0.0.1"),
+                             log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("ERR:TimeoutError" in proc.stdout or "ERR:AbortError" in proc.stdout,
+           f"fetch 以 abort 原因拒绝（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 9, f"宿主正常收尾（退出码 {proc.returncode}）")
+    expect(elapsed < 3.0, f"没有把宿主挂住（实际 {elapsed:.2f}s）")
+    expect(parsed.injected == {"F11"}, f"injected == {{F11}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_set_timeout_cleared_after_response(url: str) -> None:
+    print("\nstatus_500 + req.setTimeout(5000)：响应到了就要清掉超时定时器")
+    log = STATE / "settimeout.jsonl"
+    script = write_script("http-request-settimeout.js", SCRIPT_HTTP_REQUEST_SETTIMEOUT)
+    proc, elapsed = run_node(script, spec=spec_of("F12", "http", "status_500", "127.0.0.1"),
+                             log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout, f"拿到 500（{proc.stdout.strip()!r}）")
+    expect("TIMEOUT-EVENT" not in proc.stdout, "响应之后不再冒 timeout 事件")
+    expect(elapsed < 3.0, f"进程没被定时器吊住（实际 {elapsed:.2f}s）")
+    expect(parsed.injected == {"F12"}, f"injected == {{F12}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_without_global_fetch_records_unsupported(url: str) -> None:
+    print("\n没有全局 fetch（Node < 18）：fetch 那条路拦不到 ⇒ 必须记 unsupported")
+    log = STATE / "no-fetch.jsonl"
+    pre = write_script("pre-nofetch.js", SCRIPT_NO_FETCH)
+    script = write_script("http-request-nofetch.js", SCRIPT_HTTP_REQUEST)
+    proc, _ = run_node(script, spec=spec_of("F13", "http", "status_500", "127.0.0.1"),
+                       log=log, args=(url,), pre_require=pre)
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("F13", "")
+    expect("STATUS:500" in proc.stdout, f"http.request 那条路照旧拦（{proc.stdout.strip()!r}）")
+    expect(bool(reason) and "fetch" in reason,
+           f"unsupported[F13] 点名 fetch 拦不到（实际 {parsed.unsupported}）")
+    expect(parsed.injected == {"F13"}, f"injected == {{F13}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_log_write_failure_is_visible(url: str) -> None:
+    print("\n观测日志写不进去：故障照旧注入，但必须在 stderr 留痕")
+    log = STATE / "no-such-dir" / "fault.jsonl"
+    script = write_script("http-request-badlog.js", SCRIPT_HTTP_REQUEST)
+    proc, _ = run_node(script, spec=spec_of("F14", "http", "status_500", "127.0.0.1"),
+                       log=log, args=(url,))
+    expect("STATUS:500" in proc.stdout, f"故障照旧注入（{proc.stdout.strip()!r}）")
+    expect("观测日志写不进去" in proc.stderr,
+           f"stderr 说明观测中断（实际 {proc.stderr.strip()[:160]!r}）")
+    expect(not log.exists(), "日志文件确实没写出来")
+
+
+def test_node_patch_unknown_kind_mode_records_unsupported() -> None:
+    print("\n补丁不认识 kind:mode：必须记 unsupported，不能静默不注入")
+    log = STATE / "unknown-mode.jsonl"
+    script = write_script("ok-unknown.js", SCRIPT_OK)
+    raw = json.dumps({"faults": [{"id": "FX", "kind": "smtp", "mode": "boom",
+                                  "target": "mail.internal", "after": 0}]})
+    proc, _ = run_node(script, spec=raw, log=log)
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("FX", "")
+    expect(proc.returncode == 0, f"宿主照常跑完（退出码 {proc.returncode}）")
+    expect("smtp:boom" in reason, f"reason 点名不认识的组合（实际 {reason!r}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_node_patch_query_failed_injects_with_fake_pg() -> None:
+    print("\ndb query_failed 注入路径：目标仓库装了 pg ⇒ query 被拦下")
+    root = mkdtemp("attest-fake-pg-")
+    mod = root / "node_modules" / "pg"
+    mod.mkdir(parents=True)
+    (mod / "package.json").write_text(json.dumps({"name": "pg", "version": "0.0.0",
+                                                  "main": "index.js"}), encoding="utf-8")
+    (mod / "index.js").write_text(FAKE_PG, encoding="utf-8")
+    script = root / "host.js"
+    script.write_text(SCRIPT_PG, encoding="utf-8")
+
+    log = STATE / "pg-inject.jsonl"
+    proc, _ = run_node(script, spec=spec_of("F15", "db", "query_failed", "5432"),
+                       log=log, args=("5432",), cwd=root)
+    parsed = parse_log(log)
+    expect("CLIENT:ERR:EATTEST" in proc.stdout,
+           f"Client.query 回调拿到错误（{proc.stdout.strip()!r}）")
+    expect("POOL:ERR:EATTEST" in proc.stdout, "Pool.query 的 promise 被拒绝")
+    expect(parsed.injected == {"F15"}, f"injected == {{F15}}（实际 {parsed.injected}）")
+    expect(not parsed.unsupported, f"装了 pg 就不该记 unsupported（实际 {parsed.unsupported}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+    print("\ndb query_failed：端口不匹配 ⇒ 不注入（精确匹配）")
+    log2 = STATE / "pg-nomatch.jsonl"
+    proc2, _ = run_node(script, spec=spec_of("F16", "db", "query_failed", "6543"),
+                        log=log2, args=("5432",), cwd=root)
+    parsed2 = parse_log(log2)
+    expect("CLIENT:OK" in proc2.stdout and "POOL:OK" in proc2.stdout,
+           f"两条 query 都正常（{proc2.stdout.strip()!r}）")
+    expect(parsed2.injected == set(), f"没有 injected（实际 {parsed2.injected}）")
+    expect(not parsed2.errors, f"补丁自己没报错（实际 {parsed2.errors}）")
 
 
 def test_node_patch_does_not_touch_non_matching_target(url: str) -> None:
@@ -424,12 +627,19 @@ def main() -> int:
         test_node_patch_http_timeout(url)
         test_node_patch_http_status_500_via_request(url)
         test_node_patch_http_reset(url)
+        test_node_patch_timeout_respects_request_signal(url)
+        test_node_patch_timeout_respects_request_object_signal(url)
+        test_node_patch_set_timeout_cleared_after_response(url)
         test_node_patch_does_not_touch_non_matching_target(url)
         test_node_patch_db_connect_refused(int(srv.server_address[1]))
         test_node_patch_records_unsupported()
+        test_node_patch_query_failed_injects_with_fake_pg()
+        test_node_patch_unknown_kind_mode_records_unsupported()
+        test_node_patch_without_global_fetch_records_unsupported(url)
         test_node_patch_file_write_failed()
         test_node_patch_after_semantics()
         test_node_patch_fail_safe_on_bad_spec(url)
+        test_node_patch_log_write_failure_is_visible(url)
         test_node_patch_baseline_is_silent(url)
         test_node_patch_asserted_entry()
         test_patch_does_not_write_target_repo()

@@ -72,6 +72,15 @@ function msg(e) {
   return e && e.message ? String(e.message) : String(e);
 }
 
+/** 唯一的对外通道：观测中断必须看得见（写 stderr 失败也不能冒给宿主）。 */
+function warn(text) {
+  try {
+    process.stderr.write('attest: ' + text + '\n');
+  } catch (_) {
+    // stderr 也写不了 —— 到这一步已经没什么能做的了。
+  }
+}
+
 /** 观测日志：**单次 write 一整行** —— 分两次写会被 parse_log 静默跳过。 */
 function logEvent(ev) {
   if (!LOG_PATH) return;
@@ -81,8 +90,10 @@ function logEvent(ev) {
   LOGGING = true;
   try {
     ORIG.appendFileSync(LOG_PATH, JSON.stringify(ev) + '\n');
-  } catch (_) {
-    // 日志写不进去也不能把异常冒给宿主。
+  } catch (e) {
+    // 日志写不进去 ⇒ 故障照常注入却什么都没被观测到（包括本该解释原因的那条
+    // error 事件）。静默吞掉等于把观测中断藏起来，必须留痕。
+    warn('观测日志写不进去（' + LOG_PATH + '）：' + msg(e));
   } finally {
     LOGGING = false;
   }
@@ -244,19 +255,56 @@ function fakeResponse(statusCode) {
 }
 
 /**
+ * 宿主自己给的 abort signal：`http.request(url, options)` 的 options、
+ * `http.request(options)` 的 options、`fetch(url, init)` 的 init、
+ * `fetch(request)` 的 Request（init 优先 —— 与 fetch 规范一致）。
+ */
+function signalOf(args) {
+  const init = args[1];
+  if (init && typeof init === 'object' && init.signal) return init.signal;
+  const first = args[0];
+  if (first && typeof first === 'object' && first.signal) return first.signal;
+  return null;
+}
+
+/** 宿主 abort 时的 error —— 与真实 Node 的 http 客户端一致（ABORT_ERR / AbortError）。 */
+function abortError(sig) {
+  const e = new Error('The operation was aborted');
+  e.name = 'AbortError';
+  e.code = 'ABORT_ERR';
+  if (sig && sig.reason !== undefined) e.cause = sig.reason;
+  return e;
+}
+
+/**
  * 假的 ClientRequest。三种 mode：
- * - timeout：永不触发 response，也不结束 —— 调用方自己的超时才是唯一的出口；
+ * - timeout：永不触发 response，也不结束 —— 调用方自己的超时/abort 是唯一的出口；
  * - status_500：end() 之后给一个 500 的响应；
  * - reset：下一个 tick 触发 error。
+ *
+ * 宿主的 `options.signal` 一律尊重（已 abort 或触发 'abort' 事件）：忽略它等于
+ * 让 timeout 故障把宿主永久挂住，车道就测不到宿主的超时处理了。
  */
-function fakeRequest(mode, onResponse) {
+function fakeRequest(mode, args, onResponse) {
   const req = new EventEmitter();
   // 真的挂着 socket 会占住事件循环；假的请求对象没有 socket，不占的话宿主会在
-  // 拿到响应之前就悄悄退出（看起来像「没注入」）。destroy / abort / timeout
-  // 触发时放手 —— 那三种都是宿主自己决定不等了。
+  // 拿到响应之前就悄悄退出（看起来像「没注入」）。destroy / abort / timeout /
+  // 给出响应 / 出错时放手 —— 那几种都是宿主自己拿到结论了。
   const keep = mode === 'timeout' ? setInterval(() => {}, 1 << 30) : null;
+  let timer = null;
+  let errored = false;
   const release = () => {
     if (keep) clearInterval(keep);
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const fail = (err) => {
+    if (errored) return;
+    errored = true;
+    release();
+    req.emit('error', err);
   };
   const noop = () => req;
   req.setHeader = noop;
@@ -271,7 +319,14 @@ function fakeRequest(mode, onResponse) {
   req.abort = () => { release(); return req; };
   req.setTimeout = (ms, fn) => {
     if (typeof fn === 'function') req.once('timeout', fn);
-    setTimeout(() => { release(); req.emit('timeout'); }, ms);
+    if (timer) clearTimeout(timer);
+    // 真实 Node 在响应完成后会清掉 socket 超时 —— 存下句柄，给出结论时清掉，
+    // 否则请求早就完了还会在 ms 之后冒一个 timeout 事件、并且把进程吊住。
+    timer = setTimeout(() => {
+      timer = null;
+      release();
+      req.emit('timeout');
+    }, ms);
     return req;
   };
   let ended = false;
@@ -282,23 +337,31 @@ function fakeRequest(mode, onResponse) {
       ? rest[rest.length - 1] : null;
     if (cb) process.nextTick(cb);
     if (mode === 'status_500') {
-      process.nextTick(() => req.emit('response', fakeResponse(500)));
+      process.nextTick(() => {
+        if (errored) return;
+        release();
+        req.emit('response', fakeResponse(500));
+      });
     }
     return req;
   };
   if (typeof onResponse === 'function') req.once('response', onResponse);
   if (mode === 'reset') {
-    process.nextTick(() => req.emit('error', faultError('ECONNRESET', 'attest 注入：http reset')));
+    process.nextTick(() => fail(faultError('ECONNRESET', 'attest 注入：http reset')));
+  }
+  const sig = signalOf(args);
+  if (sig) {
+    if (sig.aborted) process.nextTick(() => fail(abortError(sig)));
+    else sig.addEventListener('abort', () => fail(abortError(sig)), { once: true });
   }
   return req;
 }
 
 function installHttp() {
-  if (!FAULTS.some((f) => f.spec.kind === 'http')) return;
-  INSTALLED.add('http:timeout');
-  INSTALLED.add('http:status_500');
-  INSTALLED.add('http:reset');
+  const httpFaults = FAULTS.filter((f) => f.spec.kind === 'http');
+  if (httpFaults.length === 0) return;
 
+  let patched = 0;
   for (const mod of [http, https]) {
     for (const name of ['request', 'get']) {
       const orig = mod[name];
@@ -308,43 +371,71 @@ function installHttp() {
         if (!host) return PASS;
         const f = pick('http', HTTP_MODES, (s) => s.target === host);
         if (!f) return PASS;
-        logInjected(f);
         const last = args[args.length - 1];
-        const req = fakeRequest(f.spec.mode, typeof last === 'function' ? last : null);
+        const req = fakeRequest(f.spec.mode, args, typeof last === 'function' ? last : null);
+        // 构造成功之后才记 injected —— 构造抛错时宿主根本遇不到故障，不能声称注入过。
+        logInjected(f);
         if (name === 'get') req.end();
         return req;
       });
+      patched += 1;
     }
   }
+  if (patched === 0) {
+    for (const f of httpFaults) {
+      LOGGED_UNSUPPORTED.add(f.spec.id);
+      logEvent({
+        event: 'unsupported',
+        fault_id: f.spec.id,
+        reason: 'http.request / https.request 都不可用，http 故障拦不到',
+      });
+    }
+    return;
+  }
+  // 键在拦截器真正装上之后才加 —— 否则收尾循环会把「没装上」当成「装上了」。
+  for (const mode of HTTP_MODES) INSTALLED.add('http:' + mode);
 
-  if (!ORIG.fetch) return;
+  if (!ORIG.fetch) {
+    for (const f of httpFaults) {
+      LOGGED_UNSUPPORTED.add(f.spec.id);
+      logEvent({
+        event: 'unsupported',
+        fault_id: f.spec.id,
+        reason: '当前 Node 没有全局 fetch，http 故障经 fetch 拦不到'
+                + '（http.request / https.request 照旧拦）',
+      });
+    }
+    return;
+  }
   globalThis.fetch = wrap(ORIG.fetch, function (args) {
     const host = hostOfFetch(args[0]);
     if (!host) return PASS;
     const f = pick('http', HTTP_MODES, (s) => s.target === host);
     if (!f) return PASS;
-    logInjected(f);
+    const sig = signalOf(args);
+    let out;
     if (f.spec.mode === 'status_500') {
-      return Promise.resolve(new Response('attest injected fault', { status: 500 }));
-    }
-    if (f.spec.mode === 'reset') {
+      out = Promise.resolve(new Response('attest injected fault', { status: 500 }));
+    } else if (f.spec.mode === 'reset') {
       const e = new TypeError('fetch failed');
       e.cause = faultError('ECONNRESET', 'attest 注入：http reset');
-      return Promise.reject(e);
+      out = Promise.reject(e);
+    } else {
+      // timeout：不响应也不结束。占住事件循环（像真的挂着 socket），宿主自己给的
+      // signal 是唯一出口 —— 忽略它等于把宿主永久挂住，车道测不到超时处理。
+      out = new Promise((_, reject) => {
+        const keep = setInterval(() => {}, 1 << 30);
+        if (!sig) return;
+        const fail = () => {
+          clearInterval(keep);
+          reject(sig.reason || new Error('The operation was aborted'));
+        };
+        if (sig.aborted) fail();
+        else sig.addEventListener('abort', fail, { once: true });
+      });
     }
-    // timeout：不响应也不结束。占住事件循环（像真的挂着 socket），只有调用方
-    // 自己给了 signal 才按 signal 拒绝 —— 否则连超时都观察不到，进程会悄悄退出。
-    return new Promise((_, reject) => {
-      const keep = setInterval(() => {}, 1 << 30);
-      const sig = args[1] && args[1].signal;
-      if (!sig) return;
-      const fail = () => {
-        clearInterval(keep);
-        reject(sig.reason || new Error('The operation was aborted'));
-      };
-      if (sig.aborted) fail();
-      else sig.addEventListener('abort', fail, { once: true });
-    });
+    logInjected(f);
+    return out;
   });
 }
 
@@ -383,8 +474,8 @@ function installQueryFailed(f) {
       const cp = this.connectionParameters || this.options || {};
       if (cp.port === undefined || String(cp.port) !== f.spec.target) return PASS;
       if (!shouldInject(f)) return PASS;
-      logInjected(f);
       const err = faultError('EATTEST', 'attest 注入：query_failed');
+      logInjected(f);
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) {
         process.nextTick(cb, err);
@@ -414,8 +505,8 @@ function installDb() {
       if (!port) return PASS;
       const f = pick('db', ['connect_refused'], (s) => s.target === port);
       if (!f) return PASS;
-      logInjected(f);
       const err = faultError('ECONNREFUSED', 'attest 注入：connect ECONNREFUSED ' + port);
+      logInjected(f);
       // 不真连。像真的连接被拒一样在下一个 tick 触发 error：宿主没挂 error
       // 监听就会崩 —— 那正是这个故障该有的样子，吞掉它等于静默失效。
       process.nextTick(() => this.emit('error', err));
@@ -458,8 +549,9 @@ function installFile() {
     fs[name] = wrap(orig, function (args) {
       const f = pick('file', modes, (s) => pathHit(args[0], s.target));
       if (!f) return PASS;
+      const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
       logInjected(f);
-      throw faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
+      throw err;
     });
   }
 
@@ -468,8 +560,8 @@ function installFile() {
     fs[name] = wrap(orig, function (args) {
       const f = pick('file', modes, (s) => pathHit(args[0], s.target));
       if (!f) return PASS;
-      logInjected(f);
       const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
+      logInjected(f);
       const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
       if (cb) process.nextTick(cb, err);
       return undefined;
@@ -484,8 +576,9 @@ function installFile() {
       prom[name] = wrap(orig, function (args) {
         const f = pick('file', modes, (s) => pathHit(args[0], s.target));
         if (!f) return PASS;
+        const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
         logInjected(f);
-        return Promise.reject(faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0])));
+        return Promise.reject(err);
       });
     }
   }
@@ -493,9 +586,9 @@ function installFile() {
   fs.createWriteStream = wrap(ORIG.createWriteStream, function (args) {
     const f = pick('file', modes, (s) => pathHit(args[0], s.target));
     if (!f) return PASS;
-    logInjected(f);
     const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
     const ws = new Writable({ write(chunk, enc, cb) { cb(err); } });
+    logInjected(f);
     process.nextTick(() => ws.destroy(err));
     return ws;
   });
@@ -524,7 +617,7 @@ function installFile() {
     if (!raw) return; // 基线跑：没有规格 ⇒ 什么都不拦，也不用记日志
     if (!LOG_PATH) {
       // 没有日志路径就无从记录观测，注入了也只会被判成「没故障」—— 不拦。
-      process.stderr.write('attest: ATTEST_FAULT_LOG 未设置，故障补丁不注入\n');
+      warn('ATTEST_FAULT_LOG 未设置，故障补丁不注入');
       return;
     }
 

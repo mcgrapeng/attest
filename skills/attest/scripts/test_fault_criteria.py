@@ -157,10 +157,14 @@ def run_of(fid: str = "F1", *, injected: bool = True, green: bool = True,
 
 def lane_of(*runs: R.FaultRun, baseline_green: bool = True,
             baseline_detail: str = "基线（无注入）：`node --test` 退出码 0",
-            setup_error: str = "") -> R.FaultLaneResult:
+            setup_error: str = "",
+            baseline_delta: dict | None = None,
+            baseline_timeout: bool = False) -> R.FaultLaneResult:
     return R.FaultLaneResult(baseline_green=baseline_green,
                              baseline_detail=baseline_detail,
-                             runs=list(runs), setup_error=setup_error)
+                             runs=list(runs), setup_error=setup_error,
+                             baseline_delta=baseline_delta,
+                             baseline_timeout=baseline_timeout)
 
 
 # ---------------------------------------------------------------- 1 名字与证据类别
@@ -177,7 +181,8 @@ def test_five_criteria_names_and_kinds() -> None:
         run_of("F1", asserted=True,
                rows_before={"refresh_token|count": 3},
                rows_after={"refresh_token|count": 3}),
-        run_of("F2", asserted=False))
+        run_of("F2", asserted=False),
+        baseline_delta={"refresh_token|count": 0})
     c3 = R.check_fault_tolerated(lane, section=True)
     c4 = R.check_fault_asserted(lane, rows, section=True)
     c5 = R.check_no_half_state(lane, rows, section=True)
@@ -398,22 +403,27 @@ def test_tolerated_without_assertion_is_warn() -> None:
 
 
 def test_no_half_state_reads_per_table_rows() -> None:
-    print("\n#11 5.5 读按（表, 判定）的复合键（R27）；count 残留按注入前后对比")
+    print("\n#11 5.5 读按（表, 判定）的复合键（R27）；残留按基线自己的增量归一")
     rows = parse_fault_rows(plan_of(PLAN))
+    # 套件正常路径自己写 K 行、故障跑也写 K 行 ⇒ 通过（多出来的行不是故障留下的）
     ok = lane_of(run_of("F1", rows_before={"refresh_token|count": 3},
-                        rows_after={"refresh_token|count": 3}))
+                        rows_after={"refresh_token|count": 5}),
+                 baseline_delta={"refresh_token|count": 2})
     c = R.check_no_half_state(ok, rows, section=True)
     expect(c.status == "pass" and "refresh_token" in " ".join(c.evidence),
-           f"count 残留、行数没增加 ⇒ 通过（实际 {c.status}）")
+           f"基线写 2 行、故障跑也写 2 行 ⇒ 通过（实际 {c.status}）")
+    # 故障跑多留一行 ⇒ 阻塞项
     grew = lane_of(run_of("F1", rows_before={"refresh_token|count": 3},
-                          rows_after={"refresh_token|count": 5}))
+                          rows_after={"refresh_token|count": 6}),
+                   baseline_delta={"refresh_token|count": 2})
     c2 = R.check_no_half_state(grew, rows, section=True)
-    expect(c2.status == "fail" and "3 → 5" in " ".join(c2.evidence),
-           f"count 残留、行数增加 ⇒ 阻塞项并给出行数（实际 {c2.status}）")
+    expect(c2.status == "fail" and "3 → 6" in " ".join(c2.evidence),
+           f"故障跑比基线多留一行 ⇒ 阻塞项并给出行数（实际 {c2.status}）")
     # 多表：按计划声明的那张表读，不是求和 —— 表 A 多 2 行、表 B 少 2 行时和不变。
     multi = lane_of(run_of(
         "F1", rows_before={"refresh_token|count": 3, "audit|count": 9},
-        rows_after={"refresh_token|count": 5, "audit|count": 7}))
+        rows_after={"refresh_token|count": 5, "audit|count": 7}),
+        baseline_delta={"refresh_token|count": 1, "audit|count": -2})
     c3 = R.check_no_half_state(multi, rows, section=True)
     expect(c3.status == "fail",
            f"多表时只看声明的那张表，求和会把它藏掉（实际 {c3.status}）")
@@ -421,9 +431,80 @@ def test_no_half_state_reads_per_table_rows() -> None:
     c4 = R.check_no_half_state(none, rows, section=True)
     expect(c4.status == "untested" and "DATABASE_URL" in c4.detail,
            f"查不了库 ⇒ 未实测并写明查哪个库（实际 {c4.status}）")
+    # 拿不到基线增量（基线那一遍的行数查不到）⇒ 判不了，不猜
+    no_delta = lane_of(run_of("F1", rows_before={"refresh_token|count": 3},
+                              rows_after={"refresh_token|count": 3}))
+    expect(R.check_no_half_state(no_delta, rows, section=True).status == "untested",
+           "没有基线增量 ⇒ 未实测（不猜「没增加就是通过」）")
     c7 = R.check_no_half_state(None, [], section=True)
     expect(c7.status == "untested" and "不适用" in c7.detail,
            f"没声明检查状态表 ⇒ 不适用（实际 {c7.status}）")
+
+
+def test_half_state_is_normalised_by_baseline_delta() -> None:
+    """C1：端到端走一遍车道 —— 套件自己会往表里写行，故障跑只要不多留就通过。
+
+    只比「注入前 vs 注入后」会让**所有套件会写的表**恒判阻塞（规格 §7 自己的示例
+    `refresh_token` 就是这种表），而用户无法修复 —— 唯一的出路是删掉「检查状态表」
+    单元格，那等于把 5.5 整个关掉。
+    """
+    print("\n#19 C1：残留按基线自己的增量归一（套件自己写的行不算半成品）")
+    plan = plan_of(PLAN)
+    rows = parse_fault_rows(plan)
+    root = py_repo()
+    m = R.discover_module(root, "src")
+    old = (R._psql, R.shutil.which, R._run_aggregate, R.aggregate_test_command)
+    old_url = os.environ.get("DATABASE_URL")
+
+    def lane_with(seq: list[str]) -> R.FaultLaneResult:
+        def fake_psql(url: str, sql: str) -> list[str]:
+            return [seq.pop(0) if seq else "0"]
+
+        def fake_which(name: str) -> str:
+            return "/usr/bin/psql" if name == "psql" else ""
+
+        def fake_run(ws, cmd, extra, env, timeout):
+            # 注入跑要留下 injected 事件，否则 5.5 会说「故障没注入成功 ⇒ 没有故障后状态」
+            log = env.get("ATTEST_FAULT_LOG")
+            if log:
+                Path(log).write_text(
+                    json.dumps({"event": "injected", "fault_id": "F1"}) + "\n",
+                    encoding="utf-8")
+            return 0, ""
+
+        R._psql, R.shutil.which = fake_psql, fake_which
+        R.aggregate_test_command = lambda mod, rt: ("true", [])
+        R._run_aggregate = fake_run
+        os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
+        try:
+            return R.run_fault_lane(
+                m, root, [FaultSpec(id="F1", kind="http", mode="timeout",
+                                    target="127.0.0.1")], timeout=60,
+                tables=[(r.table, r.residual) for r in rows
+                        if r.table and r.residual])
+        finally:
+            (R._psql, R.shutil.which, R._run_aggregate,
+             R.aggregate_test_command) = old
+            if old_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = old_url
+
+    # 车道前 0 → 基线后 2（套件正常写 2 行）→ 故障后 4（故障跑也写 2 行）⇒ 通过
+    same = lane_with(["0", "2", "4"])
+    expect(same.baseline_delta == {"refresh_token|count": 2},
+           f"基线自己那一遍的净增量是 2（实际 {same.baseline_delta}）")
+    c = R.check_no_half_state(same, rows, section=True)
+    expect(c.status == "pass",
+           f"基线写 2 行、故障跑也写 2 行 ⇒ 通过（实际 {c.status}：{c.detail[:60]}）")
+    # 故障跑多留一行（4 → 5）⇒ 阻塞项
+    extra = lane_with(["0", "2", "5"])
+    c2 = R.check_no_half_state(extra, rows, section=True)
+    expect(c2.status == "fail" and "3 → 5" not in " ".join(c2.evidence)
+           and "2 → 5" in " ".join(c2.evidence),
+           f"故障跑比基线多留一行 ⇒ 阻塞项（实际 {c2.status}：{' '.join(c2.evidence)[:90]}）")
+    expect("超出基线增量" in " ".join(c2.evidence),
+           "证据说清是「超出基线增量」而不是「行数增加了」")
 
 
 def test_same_table_two_residuals_are_measured_separately() -> None:
@@ -445,7 +526,8 @@ def test_same_table_two_residuals_are_measured_separately() -> None:
     # 「行数怎么被查」，不是「测试怎么被跑」。
     root = py_repo()
     calls: list[str] = []
-    seq = ["10", "12", "0"]
+    # 车道前 → 基线后 → 第一个故障点后（两个（表, 判定）键各查一次）
+    seq = ["10", "0", "11", "1", "12", "2"]
 
     def fake_psql(url: str, sql: str) -> list[str]:
         calls.append(sql)
@@ -481,6 +563,9 @@ def test_same_table_two_residuals_are_measured_separately() -> None:
     expect(before is not None and after is not None
            and set(before) == {"orders|count", "orders|column:status=pending"},
            f"两个（表, 判定）键都在（实际 {before}）")
+    expect(lane.baseline_delta == {"orders|count": 1,
+                                   "orders|column:status=pending": 1},
+           f"基线增量也按（表, 判定）给（实际 {lane.baseline_delta}）")
     expect('WHERE "status" IN' in " ".join(calls)
            and 'SELECT count(*) FROM "orders";' in " ".join(calls),
            f"两条声明各发了一条自己的 SQL（实际 {calls}）")
@@ -490,7 +575,8 @@ def test_same_table_two_residuals_are_measured_separately() -> None:
         run_of("F1", rows_before={"orders|count": 10, "orders|column:status=pending": 0},
                rows_after={"orders|count": 12, "orders|column:status=pending": 0}),
         run_of("F2", rows_before={"orders|count": 10, "orders|column:status=pending": 0},
-               rows_after={"orders|count": 12, "orders|column:status=pending": 0}))
+               rows_after={"orders|count": 12, "orders|column:status=pending": 0}),
+        baseline_delta={"orders|count": 1, "orders|column:status=pending": 0})
     c = R.check_no_half_state(lanes, rows, section=True)
     ev = " ".join(c.evidence)
     expect(c.status == "fail" and "F1：orders 行数 10 → 12" in ev,
@@ -502,25 +588,23 @@ def test_same_table_two_residuals_are_measured_separately() -> None:
 
 
 def test_column_residual_compares_before_and_after() -> None:
-    print("\n#13 R32：column: 残留与 count 同口径 —— 注入后不得超过注入前")
+    print("\n#13 R32：column: 残留与 count 同口径 —— 故障跑不得超过基线那一遍")
     rows = parse_fault_rows(plan_of(PLAN.replace("| count |",
                                                  "| column:status=pending |")))
-    same = lane_of(run_of("F1",
-                          rows_before={"refresh_token|column:status=pending": 3},
-                          rows_after={"refresh_token|column:status=pending": 3}))
+    key = "refresh_token|column:status=pending"
+    same = lane_of(run_of("F1", rows_before={key: 3}, rows_after={key: 3}),
+                   baseline_delta={key: 0})
     c1 = R.check_no_half_state(same, rows, section=True)
     expect(c1.status == "pass",
            f"注入前已有 3 行中间态、注入后仍是 3 行 ⇒ 通过（实际 {c1.status}）")
     expect("3 → 3" in " ".join(c1.evidence),
            f"evidence 给出前后行数（{' '.join(c1.evidence)[:70]}）")
-    fewer = lane_of(run_of("F1",
-                           rows_before={"refresh_token|column:status=pending": 3},
-                           rows_after={"refresh_token|column:status=pending": 1}))
+    fewer = lane_of(run_of("F1", rows_before={key: 3}, rows_after={key: 1}),
+                    baseline_delta={key: 0})
     expect(R.check_no_half_state(fewer, rows, section=True).status == "pass",
            "注入后中间态行数减少 ⇒ 通过")
-    grew = lane_of(run_of("F1",
-                          rows_before={"refresh_token|column:status=pending": 0},
-                          rows_after={"refresh_token|column:status=pending": 2}))
+    grew = lane_of(run_of("F1", rows_before={key: 0}, rows_after={key: 2}),
+                   baseline_delta={key: 0})
     c2 = R.check_no_half_state(grew, rows, section=True)
     expect(c2.status == "fail",
            f"注入前 0 行、注入后 2 行 ⇒ 仍是阻塞项（实际 {c2.status}）")
@@ -597,6 +681,10 @@ def test_report_sub_block_and_counts() -> None:
     expect("断言标记：有" in out and "断言标记：无" in out,
            "每行都写了有无断言标记")
     expect("unsupported：" in out, "unsupported 的原因写进子块")
+    # 基线那一行只出现一次 —— `baseline_detail` 自己就以「基线（无注入）：」开头，
+    # 子块不能再前置一次（否则是「基线（无注入）：基线（无注入）：…」）。
+    expect(out.count("基线（无注入）：") == 1,
+           f"基线标签不重复（实际出现 {out.count('基线（无注入）：')} 次）")
     buf2 = io.StringIO()
     with contextlib.redirect_stdout(buf2):
         R._fault_report_section(None)
@@ -725,6 +813,7 @@ def main() -> int:
                test_setup_error_wins_over_baseline_green,
                test_tolerated_without_assertion_is_warn,
                test_no_half_state_reads_per_table_rows,
+               test_half_state_is_normalised_by_baseline_delta,
                test_same_table_two_residuals_are_measured_separately,
                test_column_residual_compares_before_and_after,
                test_partial_injection_downgrades_to_warn,

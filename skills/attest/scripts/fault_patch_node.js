@@ -192,7 +192,10 @@ function loadSpec(raw) {
       return null;
     }
     out.push({
-      spec: { id: r.id, kind: r.kind, mode: r.mode, target: r.target, after: after },
+      spec: { id: r.id, kind: r.kind, mode: r.mode, target: r.target, after: after,
+              // file 故障的第二道比对用（见 pathHit）；解析不了就退回 target 本身，
+              // 与 Python 补丁 `_realpath` 的回退同一条规则。
+              real: realOf(r.target) || r.target },
       count: 0,
     });
   }
@@ -544,10 +547,37 @@ function pathOf(p) {
   return '';
 }
 
-function pathHit(p, target) {
+function realOf(p) {
+  // `realpathSync` 对不存在的路径抛 ENOENT —— 而要写的文件**本来就还不存在**。
+  // 逐级回退到存在的最长前缀，再把剩下的拼回去（`os.path.realpath` 天然就是这个
+  // 行为，Node 这边得自己走一遍）。
+  let head = p;
+  const rest = [];
+  for (let i = 0; i < 32; i++) {
+    try {
+      const real = fs.realpathSync(head);
+      return rest.length ? path.join(real, ...rest.slice().reverse()) : real;
+    } catch (_) {
+      const parent = path.dirname(head);
+      if (!parent || parent === head) return '';
+      rest.push(path.basename(head));
+      head = parent;
+    }
+  }
+  return '';
+}
+
+function pathHit(p, spec) {
   if (LOGGING) return false;
   const s = pathOf(p);
-  return s !== '' && s.startsWith(target);
+  if (s === '') return false;
+  if (s.startsWith(spec.target)) return true;
+  // 第二道比对走 realpath（与 Python 补丁同规则）：macOS 上 `/var` → `/private/var`，
+  // 宿主给的路径与 target 可能差一层；不补这一道的话这条 file 故障会**静默不注入**。
+  // 仍是前缀比对，不误伤别处的写。
+  if (!spec.real) return false;
+  const rs = realOf(s);
+  return rs !== '' && rs.startsWith(spec.real);
 }
 
 function installFile() {
@@ -558,7 +588,7 @@ function installFile() {
   for (const name of ['writeFileSync', 'appendFileSync']) {
     const orig = ORIG[name];
     fs[name] = wrap(orig, function (args) {
-      const f = pick('file', modes, (s) => pathHit(args[0], s.target));
+      const f = pick('file', modes, (s) => pathHit(args[0], s));
       if (!f) return PASS;
       const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
       logInjected(f);
@@ -569,7 +599,7 @@ function installFile() {
   for (const name of ['writeFile', 'appendFile']) {
     const orig = ORIG[name];
     fs[name] = wrap(orig, function (args) {
-      const f = pick('file', modes, (s) => pathHit(args[0], s.target));
+      const f = pick('file', modes, (s) => pathHit(args[0], s));
       if (!f) return PASS;
       const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
       logInjected(f);
@@ -585,7 +615,7 @@ function installFile() {
       const orig = prom[name];
       if (typeof orig !== 'function') continue;
       prom[name] = wrap(orig, function (args) {
-        const f = pick('file', modes, (s) => pathHit(args[0], s.target));
+        const f = pick('file', modes, (s) => pathHit(args[0], s));
         if (!f) return PASS;
         const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
         logInjected(f);
@@ -595,7 +625,7 @@ function installFile() {
   }
 
   fs.createWriteStream = wrap(ORIG.createWriteStream, function (args) {
-    const f = pick('file', modes, (s) => pathHit(args[0], s.target));
+    const f = pick('file', modes, (s) => pathHit(args[0], s));
     if (!f) return PASS;
     const err = faultError('EIO', 'attest 注入：write_failed ' + pathOf(args[0]));
     const ws = new Writable({ write(chunk, enc, cb) { cb(err); } });

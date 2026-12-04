@@ -8,8 +8,13 @@
 种类（两侧共用一张表）：
 
     Python：except（`except X:` 整个 handler）/ raise（`raise ...` 语句）
-    TS/JS ：catch（CatchClause）/ reject（`.catch(...)`）/
-            errcheck（`err !== null` 这类对**错误标识符**的空值检查；`user !== null` 不算）
+    TS/JS ：catch（CatchClause）/ reject（`.catch(...)` 的**回调体**）/
+            errcheck（`err !== null` 这类对**错误标识符**的空值检查的**then 分支**；
+            `user !== null` 不算）
+
+    TS 的 reject / errcheck 取的是**处理体**，不含条件行或 `.catch(` 那一行 ——
+    那些行在 happy path 上必然执行，5.1 问「块里每一行都没被覆盖」时把它们算进去
+    就永远判不出「从未进入」。
 
 等级按**文件构成**判定：全是 Python ⇒ L3（标准库 `ast`，不需要任何后端）；
 含 TS/JS 且后端可用 ⇒ L3；含 TS/JS 但后端不可用 ⇒ L2。降级只影响 TS/JS 那一侧

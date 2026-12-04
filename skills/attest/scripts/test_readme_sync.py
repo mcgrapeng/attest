@@ -497,7 +497,8 @@ def main() -> int:
            f"readiness.py 除临时目录豁免外没有写盘调用（实际 {ready_hits}）")
     temp_hits = _temp_only_hits(ready_tree)
     expect(sorted({h.split("()@")[0] for h in temp_hits}) == sorted(_TEMP_ONLY),
-           f"readiness.py 的写盘只来自那两个临时目录豁免（实际 {temp_hits}）")
+           f"readiness.py 命中写盘名单的调用只有那两个显式豁免"
+           f"（未列名的写盘调用照样绿 —— 行为层靠 test_fault_lane.py #8；实际 {temp_hits}）")
 
     print("\nREADME 用到的资源文件都存在")
     for asset in ("skills/attest/assets/hero.png",

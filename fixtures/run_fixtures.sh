@@ -286,6 +286,7 @@ EOF
 
 check fault-ts src 1 have_node --plan plan.md --fault-lane <<'EOF'
 +错误路径从未被测试触达
++2 个错误处理块都被测试触达
 +错误处理缺可观测性
 +依赖故障可容忍
 +故障行为有断言

@@ -1364,6 +1364,27 @@ function enclosingGuard(SK, node) {
   return node;
 }
 
+// 守卫的**处理体**（then 分支 / while 循环体）；取不到返回 null。
+//
+// 5.1 判「块里每一行都没被覆盖」—— 整个 `if` 语句的范围包含**条件行**，而条件行
+// 在 happy path 上一定会执行（`if (err !== null)` 每次都求值），于是 `errcheck`
+// 永远判不出「从未进入」。`reject` 同理：`.catch(` 那一行在 promise 正常结束时就
+// 执行了。范围必须收到处理体上，才问得出「错误处理有没有被测到」。
+function guardBody(SK, guard) {
+  if (!guard) return null;
+  if (guard.kind === SK.IfStatement) return guard.thenStatement || null;
+  if (guard.kind === SK.WhileStatement) return guard.statement || null;
+  return null;
+}
+
+// `.catch(fn)` 的回调体（块体）；回调不是函数或没有块体时返回 null。
+function rejectBody(SK, call) {
+  const fn = (call.arguments || [])[0];
+  if (!fn) return null;
+  if (fn.kind !== SK.ArrowFunction && fn.kind !== SK.FunctionExpression) return null;
+  return fn.body && fn.body.kind === SK.Block ? fn.body : fn;
+}
+
 function collectErrorBlocks(backend, files) {
   const SK = backend.syntaxKind;
   const out = [];
@@ -1392,20 +1413,43 @@ function collectErrorBlocks(backend, files) {
     // null 字面量按源码文本认，不靠 SyntaxKind.NullKeyword（少一个 kind 不至于静默少判）
     const isNull = (n) => !!n && src.slice(startOf(n), endOf(n)).trim() === "null";
     const opText = (n) => (n.operatorToken ? (backend.opMap[n.operatorToken.kind] || "") : "");
-    const push = (kind, node, detail) => {
-      out.push({ file: rel, start: lineOf(startOf(node)), end: endLineOf(node),
-                 kind: kind, observable: hasObservableCall(backend, node),
+    // 处理体的行范围 = **第一条到最后一条语句**（块体）或单语句自身；没有语句返回 null。
+    //
+    // 为什么不能含花括号行与条件行：node 的未覆盖行只算**整行**未覆盖的行，
+    // `} catch (err) {`、`if (err !== null) {`、`.catch((e) => {` 这些行在 happy
+    // path 上一定被执行过 ⇒ 5.1「块里每一行都没被覆盖」永远不成立（实测：
+    // errcheck 与 reject 因此对 5.1 零贡献）。语句范围问的才是「错误处理有没有被测到」。
+    const spanOf = (body) => {
+      if (!body) return null;
+      if (body.kind !== SK.Block) {
+        return [lineOf(startOf(body)), endLineOf(body)];
+      }
+      let first = null;
+      let last = null;
+      backend.forEachChild(body, (c) => {
+        const s = lineOf(startOf(c));
+        const e = endLineOf(c);
+        if (first === null || s < first) first = s;
+        if (last === null || e > last) last = e;
+      });
+      return first === null ? null : [first, last];
+    };
+    const push = (kind, rangeNode, body, detail) => {
+      const span = spanOf(body) || [lineOf(startOf(rangeNode)), endLineOf(rangeNode)];
+      out.push({ file: rel, start: span[0], end: span[1], kind: kind,
+                 observable: hasObservableCall(backend, body || rangeNode),
                  detail: String(detail || "").slice(0, 80) });
     };
 
     const visit = (node) => {
       const k = node.kind;
       if (k === SK.CatchClause) {
-        push("catch", node, firstLine(node));
+        push("catch", node, node.block, firstLine(node));
       } else if (k === SK.CallExpression) {
         const e = node.expression;
         if (e && e.kind === SK.PropertyAccessExpression && text(e.name) === "catch") {
-          push("reject", node, firstLine(node));
+          // 范围取**回调体**（detail 仍给 `.catch(` 那一行，人读得懂是哪个调用）。
+          push("reject", node, rejectBody(SK, node), firstLine(node));
         }
       } else if (k === SK.BinaryExpression) {
         const op = opText(node);
@@ -1415,8 +1459,10 @@ function collectErrorBlocks(backend, files) {
           const rightNull = isNull(node.right);
           const other = leftNull ? node.right : node.left;
           if (leftNull !== rightNull && ERROR_NAMES.has(errorNameOf(SK, other))) {
-            // 块取包住这个检查的 if / while —— 光看表达式永远判不出「错误有没有被记下来」
-            push("errcheck", enclosingGuard(SK, node), firstLine(node));
+            // 块取包住这个检查的 if / while 的**处理体** —— 光看表达式永远判不出
+            // 「错误有没有被记下来」；含条件行则 5.1 永远判不出「从未进入」。
+            const guard = enclosingGuard(SK, node);
+            push("errcheck", guard, guardBody(SK, guard), firstLine(guard));
           }
         }
       }

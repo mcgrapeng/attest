@@ -1035,27 +1035,8 @@ class FaultRow:
     residual: str = ""
 
 
-def _fault_section_lines(plan: Plan) -> list[tuple[int, str]] | None:
-    """故障策略节的正文行 `[(计划里的行号, 文本)]`；没有这一节返回 None。
-
-    代码围栏里的示例不算。只认**节标题**（`##` 开头）—— 一级标题是文档标题
-    （`req_plan new` 写的 `# 测试计划：{feature}`），功能名里带「故障 / robust」
-    就会把整份文档当成这一节读进来。带行号是为了报红时能点名是哪一行。
-    """
-    lines = plan.text.splitlines()
-    in_fence = False
-    start = None
-    for i, ln in enumerate(lines):
-        if ln.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if ln.startswith("##") and _FAULT_HEADING_RE.search(ln):
-            start = i
-            break
-    if start is None:
-        return None
+def _fault_section_body(lines: list[str], start: int) -> list[tuple[int, str]]:
+    """从第 `start` 行的节标题起，读到同级或更高级的下一个标题为止。"""
     level = len(lines[start]) - len(lines[start].lstrip("#"))
     body: list[tuple[int, str]] = []
     in_fence = False
@@ -1070,6 +1051,38 @@ def _fault_section_lines(plan: Plan) -> list[tuple[int, str]] | None:
             break                       # 同级或更高级的标题 ⇒ 换节了
         body.append((i + 1, ln))        # 行号按计划文件里的 1-based 行号
     return body
+
+
+def _fault_section_lines(plan: Plan) -> list[tuple[int, str]] | None:
+    """故障策略节的正文行 `[(计划里的行号, 文本)]`；没有这一节返回 None。
+
+    代码围栏里的示例不算。只认**节标题**（`##` 开头）—— 一级标题是文档标题
+    （`req_plan new` 写的 `# 测试计划：{feature}`），功能名里带「故障 / robust」
+    就会把整份文档当成这一节读进来。带行号是为了报红时能点名是哪一行。
+
+    **关键词命中好几节时挑第一个确实含表格的**：`## 健壮性目标`（散文）+ `## 故障策略`
+    （表）是文档化的常见形态，只认第一节会拿散文去解析 ⇒ 报一条点名错误章节的
+    「写了节但没数据行」，而真正的故障点整节消失。一节都没表格时退回第一节
+    （那条「写了节但没数据行」的报红照旧成立）。
+    """
+    lines = plan.text.splitlines()
+    in_fence = False
+    starts: list[int] = []
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if ln.startswith("##") and _FAULT_HEADING_RE.search(ln):
+            starts.append(i)
+    if not starts:
+        return None
+    bodies = [_fault_section_body(lines, s) for s in starts]
+    for body in bodies:
+        if any(_ROW_RE.match(ln) for _, ln in body):
+            return body
+    return bodies[0]
 
 
 def _fault_sep_row(ln: str) -> bool:
@@ -1145,9 +1158,29 @@ def _fault_cell(row: list[str], i: int | None) -> str:
     return row[i] if i is not None and 0 <= i < len(row) else ""
 
 
+def _fault_need_assert_state(cell: str) -> bool | None:
+    """需要断言列的值 ⇒ True / False；**认不出返回 None**（由报红接手）。
+
+    接受集比「是 / yes / true」宽：`Y` 与 `需要` 是中文作者真正会打出来的两个；
+    认不出的非空值必须报红，不能静默当成 False —— 那会**静默关掉**该故障点的
+    5.4，而分母只数声明了的那几条，报出来的绿会夸大测过的东西。
+    """
+    v = re.sub(r"\s+", "", cell).lower()
+    if not v:
+        return False
+    if v in ("是", "yes", "true", "y", "需要", "1"):
+        return True
+    if v in ("否", "no", "false", "n", "不", "0"):
+        return False
+    return None
+
+
 def _fault_need_assert(cell: str) -> bool:
-    """需要断言：是 / yes / true 视为 True。"""
-    return cell.strip().lower() in ("是", "yes", "true")
+    """需要断言：是 / yes / true / y / 需要 / 1 视为 True。
+
+    认不出的值按 False（`fault_section_errors` 会为它报红，不会静默通过）。
+    """
+    return _fault_need_assert_state(cell) is True
 
 
 def _fault_residual_ok(raw: str) -> bool:
@@ -1190,8 +1223,9 @@ def fault_section_errors(plan: Plan) -> list[str]:
       - 期望行为为空  —— `compile_spec` 也报（`expect 列为空`）
     前缀不同（本函数带 `故障策略：`，`compile_spec` 不带），别按整串去重。
 
-    **不重叠**的两条只有这里有：`table` / `residual` 那一对（填了一边没填
-    另一边）与 residual 格式不认识 —— `fault_inject` 根本不解析 residual。
+    **不重叠**的三条只有这里有：`table` / `residual` 那一对（填了一边没填
+    另一边）、residual 格式不认识、需要断言列的值认不出 —— `fault_inject` 根本不
+    解析 residual，也不看需要断言列。
 
     「故障点 id 在计划里但规格编译不出」不归这里：那是就绪度检查时才知道的事
     （规格编译在 `readiness` 里做），计划核对时无从知道。
@@ -1249,6 +1283,16 @@ def fault_section_errors(plan: Plan) -> list[str]:
         if r.residual and not _fault_residual_ok(r.residual):
             errors.append(f"{label}：残留判定格式不认识（{r.residual!r}）"
                           f" —— 只认 count 或 column:<列>=<值1,值2>")
+    # 需要断言列：认不出的值报红 —— 静默当成 False 会**关掉**这条故障点的 5.4，
+    # 而 5.4 的分母只数声明了的那几条，报出来的绿会夸大测过的东西。
+    cols = _fault_columns(header)
+    for raw, r in zip(data_rows, rows):
+        cell = _fault_cell(raw, cols.get("need_assert"))
+        if _fault_need_assert_state(cell) is None:
+            label = f"故障策略：故障点 {r.id}" if r.id else "故障策略：id 为空的行"
+            errors.append(f"{label}：需要断言列的值不认识（{cell.strip()!r}）"
+                          f" —— 写 是 / yes / y / 需要 / 1（要断言）"
+                          f"或 否 / no / n / 0（不要）")
     return errors
 
 

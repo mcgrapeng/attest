@@ -454,11 +454,14 @@ def test_rows_are_per_table_not_summed() -> None:
     后一行把前一行挤掉。
     `shutil.which` 与 `_psql` 一起 stub 掉：没有 psql 的机器上这条用例照样跑（否则它
     既不执行也够不着按表那条路径）。
+
+    四个测量点：车道前 B0、基线后 B1、故障点 1 后 A1、故障点 2 后 A2。每个 run 拿的
+    是**自己那一遍**的前后（run1: B1→A1，run2: A1→A2），`baseline_delta` 是 B1−B0。
     """
     print("\n#11 注入前后行数按（表, 判定）给（不是求和 —— a 多 2 行、b 少 2 行时和不变）")
     root = make_repo()
-    # 基线前 / 第一个故障点后 / 第二个故障点后
-    seq = {"a": ["3", "5", "5"], "b": ["7", "5", "5"]}
+    # 车道前 / 基线后 / 第一个故障点后 / 第二个故障点后
+    seq = {"a": ["3", "5", "7", "9"], "b": ["7", "5", "3", "1"]}
     calls: list[str] = []
 
     def fake_psql(url: str, sql: str) -> list[str]:
@@ -489,18 +492,20 @@ def test_rows_are_per_table_not_summed() -> None:
         expect(False, f"应当有两个 run（实际 {len(res.runs)}）")
         return
     first, second = res.runs
-    expect(first.rows_before == {"a|count": 3, "b|count": 7},
-           f"注入前按（表, 判定）给（实际 {first.rows_before}）")
-    expect(first.rows_after == {"a|count": 5, "b|count": 5},
+    expect(first.rows_before == {"a|count": 5, "b|count": 5},
+           f"第一个 run 的「之前」是基线后的状态（实际 {first.rows_before}）")
+    expect(first.rows_after == {"a|count": 7, "b|count": 3},
            f"注入后按（表, 判定）给（实际 {first.rows_after}）")
     expect(first.rows_before != first.rows_after,
            "按表给才看得见变化（求和两边都是 10 —— 这正是求和会藏掉的情况）")
-    expect(second.rows_before == {"a|count": 3, "b|count": 7},
-           f"第二个 run 的注入前也是同一份内容（实际 {second.rows_before}）")
+    expect(second.rows_before == {"a|count": 7, "b|count": 3},
+           f"第二个 run 的「之前」是第一个故障点之后的状态（实际 {second.rows_before}）")
+    expect(res.baseline_delta == {"a|count": 2, "b|count": -2},
+           f"基线自己那一遍的净增量按（表, 判定）给（实际 {res.baseline_delta}）")
     expect(first.rows_before is not second.rows_before,
            "每个 run 拿自己的 dict 拷贝（共享同一个对象的话改一个会改到全部）")
     first.rows_before["a|count"] = 999
-    expect(second.rows_before == {"a|count": 3, "b|count": 7},
+    expect(second.rows_before == {"a|count": 7, "b|count": 3},
            f"改一个 run 的映射不影响另一个（实际 {second.rows_before}）")
     expect('FROM "a"' in " ".join(calls) and 'FROM "b"' in " ".join(calls),
            f"SQL 按表名查、表名带引号转义（实际 {calls}）")
@@ -523,8 +528,11 @@ def test_timeout_kills_whole_process_group() -> None:
     survivors: list[int] = []
     try:
         res = R.run_fault_lane(module_of(root), root, [spec()], timeout=3)
-        expect(res.baseline_green is False and "124" in res.baseline_detail,
+        # 超时不是「红基线」—— baseline_detail 必须说「基线超时」，别把超时说成测试红了。
+        expect(res.baseline_green is False and res.baseline_timeout is True,
                f"基线超时（{res.baseline_detail[:80]}）")
+        expect("基线超时" in res.baseline_detail and "已红" not in res.baseline_detail,
+               f"baseline_detail 说「基线超时」而不是「基线已红」（{res.baseline_detail[:80]}）")
         pids = _pids_in(pid_file)
         expect(bool(pids), "孤儿进程确实起来了（pid 文件在）")
         survivors = _wait_dead(pids)
@@ -614,6 +622,74 @@ def test_node_options_is_appended_not_overwritten() -> None:
            f"宿主自己的 NODE_OPTIONS 还在（detail：{res.runs[0].detail[:120]}）")
 
 
+def test_baseline_also_loads_the_patch() -> None:
+    """I2：基线也加载补丁（`ATTEST_FAULT_SPEC=""`、不给日志路径）。
+
+    不加载的话，「补丁一加载就把宿主搞崩」这类 bug 只会让每个注入跑变红、基线保持绿，
+    5.3 会报「N/N 个故障点不可容忍」并把用户指向他们自己的应用 —— 没有任何信号说明
+    是工具搞崩了宿主。补丁没有规格时 early-return，是文档化的静默 no-op。
+    """
+    print("\n#15 基线也加载补丁（规格为空、不给日志路径）；加载即崩的补丁让基线变红")
+    root = make_repo()
+    seen: list[dict[str, str]] = []
+
+    def fake_run(ws, cmd, extra, env, timeout):
+        seen.append(dict(env))
+        return 0, ""
+
+    old = R._run_aggregate
+    R._run_aggregate = fake_run
+    try:
+        res = R.run_fault_lane(module_of(root), root, [spec()], timeout=60)
+    finally:
+        R._run_aggregate = old
+    expect(len(seen) == 2, f"基线 + 一个故障点各跑一遍（实际 {len(seen)}）")
+    if len(seen) != 2:
+        return
+    base, inj = seen
+    expect("--require" in base.get("NODE_OPTIONS", ""),
+           f"基线环境里挂了补丁（NODE_OPTIONS={base.get('NODE_OPTIONS', '')[:80]!r}）")
+    expect(base.get("ATTEST_FAULT_SPEC") == "",
+           f"基线的规格是空串（实际 {base.get('ATTEST_FAULT_SPEC')!r}）")
+    expect(not base.get("ATTEST_FAULT_LOG"),
+           "基线不给日志路径（补丁没有规格时完全静默）")
+    expect(inj.get("ATTEST_FAULT_SPEC", "").startswith("{")
+           and inj.get("ATTEST_FAULT_LOG", "").endswith("fault-0.log"),
+           "注入跑带规格与日志路径（两遍只差这两项）")
+    expect(res.baseline_green is True, "基线绿（补丁在没有规格时是 no-op）")
+
+    # 加载即崩的假补丁：基线必须红（而不是只有注入跑红、基线绿 ⇒ 误归因成故障）。
+    broken = mkdtemp("attest-fault-broken-") / "fault_patch_node.js"
+    broken.write_text("throw new Error('attest 假补丁：加载即崩');\n", encoding="utf-8")
+    old_path = R.fault_inject.node_patch_path
+    R.fault_inject.node_patch_path = lambda: broken
+    try:
+        res2 = R.run_fault_lane(module_of(root), root, [spec()], timeout=60)
+    finally:
+        R.fault_inject.node_patch_path = old_path
+    expect(res2.baseline_green is False and res2.baseline_timeout is False,
+           f"加载即崩的补丁让**基线**变红（{res2.baseline_detail[:80]}）")
+    c = R.check_fault_tolerated(res2, section=True)
+    expect(c.status == "untested" and "基线" in c.detail,
+           f"5.3 说「基线已红」而不是「N/N 个故障点不可容忍」（{c.status}：{c.detail[:80]}）")
+
+
+def test_timeout_salvages_output_into_baseline_detail() -> None:
+    """I5：超时捞回的输出必须进 `baseline_detail` —— 超时时那正是用户最想看的东西。"""
+    print("\n#16 超时捞回的输出出现在 baseline_detail 里")
+    root = make_repo(script="node hang.js")
+    (root / "hang.js").write_text(
+        "process.stdout.write('MARKER-已跑出来的输出\\n');\n"
+        "setInterval(() => {}, 1000);\n", encoding="utf-8")
+    res = R.run_fault_lane(module_of(root), root, [spec()], timeout=3)
+    expect(res.baseline_timeout is True, "基线超时")
+    expect("MARKER-已跑出来的输出" in res.baseline_detail,
+           f"捞回的输出在 baseline_detail 里（实际：{res.baseline_detail[:160]}）")
+    c = R.check_fault_tolerated(res, section=True)
+    expect(c.status == "untested" and "超时" in c.detail and "已红" not in c.detail,
+           f"5.3 说「基线超时」而不是「基线已红」（{c.status}：{c.detail[:100]}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -635,7 +711,9 @@ def main() -> int:
                test_rows_are_per_table_not_summed,
                test_timeout_kills_whole_process_group,
                test_node_options_is_appended_not_overwritten,
-               test_abort_path_kills_whole_process_group):
+               test_abort_path_kills_whole_process_group,
+               test_baseline_also_loads_the_patch,
+               test_timeout_salvages_output_into_baseline_detail):
         fn()
     print()
     for d in TMPDIRS:

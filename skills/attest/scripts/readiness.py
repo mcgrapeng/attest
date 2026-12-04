@@ -1142,7 +1142,12 @@ def run_coverage(m: Module, timeout: int = 120,
 
 @dataclass
 class FaultRun:
-    """一个故障点注入跑完的结果。"""
+    """一个故障点注入跑完的结果。
+
+    `rows_before` / `rows_after` 是**这个故障点自己那一遍**的前后行数（不是整条车道
+    的）—— 5.5 要问的是「这次故障有没有比正常那一遍多留下东西」，按基线自己的增量
+    归一（见 `run_fault_lane`）。
+    """
 
     fault_id: str
     injected: bool
@@ -1163,6 +1168,11 @@ class FaultLaneResult:
     baseline_detail: str
     runs: list[FaultRun] = field(default_factory=list)
     setup_error: str = ""
+    #: 基线那一遍自己造成的净增量（基线后 − 基线前），按（表, 判定）复合键给。
+    #: 5.5 拿它归一：测试套件自己会往表里写行，故障跑只要不比基线那一遍多留就通过。
+    baseline_delta: dict[str, int] | None = None
+    #: 基线不是「红」而是**超时**（退出码 124）—— 超时不是红基线，报告里必须分开说。
+    baseline_timeout: bool = False
 
 
 #: 注入没被观测到时必须说清的可能原因 —— 补丁在 worker 里没生效这件事补丁自己
@@ -1222,6 +1232,27 @@ def _fault_lane_env(ws: Path, extra: dict[str, str] | None = None
     return env
 
 
+def _fault_patch_env(ws: Path, tmp: Path, patch: Path, node_repo: bool,
+                     extra: dict[str, str]) -> dict[str, str]:
+    """装了补丁的车道环境（基线与每个注入跑**同一套加载方式**，只差规格与日志）。
+
+    基线也走这里（`ATTEST_FAULT_SPEC=""`）—— 补丁没有规格时 early-return，是文档化的
+    静默 no-op；不加载的话「补丁一加载就把宿主搞崩」只会让注入跑变红、基线保持绿，
+    5.3 会把用户指向他们自己的应用。
+    """
+    env = _fault_lane_env(ws, extra)
+    if node_repo:
+        # **追加**而不是覆盖：宿主自己的 NODE_OPTIONS（例 --max-old-space-size）
+        # 被丢掉就是改变宿主行为。
+        require = f'--require "{patch}"'
+        old_opts = env.get("NODE_OPTIONS", "").strip()
+        env["NODE_OPTIONS"] = f"{old_opts} {require}" if old_opts else require
+    else:
+        old = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (f"{tmp}{os.pathsep}{old}" if old else str(tmp))
+    return env
+
+
 def _kill_proc_group(proc, posix: bool) -> None:
     """杀掉被测命令的**整个进程组**（`/bin/sh` + node / vitest / pytest）。
 
@@ -1276,7 +1307,8 @@ def _run_aggregate(ws: Path, cmd: str, extra: list[str],
                 out, _ = proc.communicate(timeout=10)   # 收尸，顺带捞回已产出的输出
             except Exception:
                 out = ""
-            return 124, f"聚合测试命令超时（{timeout}s）"
+            # 捞回来的输出要**带出去**：超时时用户最想看的就是已经跑出来的那些行。
+            return 124, (out or "") + f"\n聚合测试命令超时（{timeout}s）"
         return proc.returncode, out or ""
     finally:
         # 中止路径（Ctrl-C 的 KeyboardInterrupt）走这里 —— 连「Popen 刚返回、还没进
@@ -1314,10 +1346,14 @@ def _fault_error_key(msg: str) -> tuple[str, str] | None:
 
 
 def _fault_detail(baseline_green: bool, spec: fault_inject.FaultSpec,
-                  flog: fault_inject.FaultLog, green: bool, out: str) -> str:
+                  flog: fault_inject.FaultLog, green: bool, out: str,
+                  baseline_timeout: bool = False,
+                  run_timeout: bool = False) -> str:
     """一个故障点的 detail：注入是否生效 + 归因结论 + 辅助信息。"""
     parts: list[str] = []
-    if not baseline_green:
+    if baseline_timeout:
+        parts.append("基线超时（无注入时命令就没在预算内结束）⇒ 本次结果不可归因到这个故障点")
+    elif not baseline_green:
         parts.append("基线已红（无注入时测试就没过）⇒ 本次结果不可归因到这个故障点")
     if flog.injected:
         parts.append(f"注入生效（{spec.kind} {spec.mode} → {spec.target}）")
@@ -1331,7 +1367,10 @@ def _fault_detail(baseline_green: bool, spec: fault_inject.FaultSpec,
     if flog.errors:
         parts.append("补丁报 error：" + "；".join(sorted(flog.errors.values())))
     if baseline_green:
-        parts.append("故障下测试仍绿" if green else "故障下测试变红")
+        if run_timeout:
+            parts.append("故障下测试超时（没在单次预算内结束 —— 挂住也是一种没扛住）")
+        else:
+            parts.append("故障下测试仍绿" if green else "故障下测试变红")
     fails = _failed_tests_detail(out) or _failed_tests(out)
     if fails:
         parts.append("失败用例（辅助信息，不作判定依据）：" + "；".join(fails[:3]))
@@ -1407,11 +1446,16 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
     变成不可见。`specs` 为空时用计划编译出来的规格。**这道闸门在基线之前**：一份有
     报红的计划不该白跑一整遍测试。
 
-    `tables`（`{表名: 残留判定}` 或 `[(表名, 残留判定), …]`）给了就在基线之前与每个
-    故障点跑完之后各查一次行数，**按（表, 判定）给**（复合键，不求和 —— 求和会把
-    「A 多 2 行、B 少 2 行」藏掉；同一个表名配两种判定时也各自测一次）；连接串取
-    **测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查 schema
+    `tables`（`{表名: 残留判定}` 或 `[(表名, 残留判定), …]`）给了就在基线之前、基线
+    之后与每个故障点跑完之后各查一次行数，**按（表, 判定）给**（复合键，不求和 ——
+    求和会把「A 多 2 行、B 少 2 行」藏掉；同一个表名配两种判定时也各自测一次）；连接
+    串取**测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查 schema
     用的，可能是另一个库）。
+
+    **每个 `FaultRun` 拿的是「自己那一遍之前 / 之后」的行数**，外加整条车道的
+    `baseline_delta`（基线后 − 基线前）。5.5 判的是
+    `(本故障点后 − 本故障点前) <= baseline_delta`：**测试套件自己会往表里写行**，那些
+    行不是故障留下的；只比「注入前 vs 注入后」会让所有套件会写的表恒判阻塞。
     """
     import tempfile
     got = aggregate_test_command(m, root)
@@ -1434,26 +1478,7 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
             return FaultLaneResult(False, "", [], "；".join(merged))
         specs = specs or plan_specs
 
-    env0 = _fault_lane_env(ws)
-    rows_before = (_residual_rows(env0.get(db_env_var, ""), tables)
-                   if tables else None)
-
-    # 基线：无注入（不设规格、不设日志路径 —— 补丁没有规格时是完全静默的 no-op）。
-    code, out = _run_aggregate(ws, base_cmd, extra, env0, timeout)
-    baseline_green = code == 0
-    fails = _failed_tests_detail(out) or _failed_tests(out)
-    baseline_detail = f"基线（无注入）：`{base_cmd}` 退出码 {code}"
-    if fails:
-        baseline_detail += "；失败用例：" + "；".join(fails[:3])
-    elif not baseline_green and out.strip():
-        baseline_detail += "；" + " ".join(out.split())[-200:]
-
-    if not specs:
-        return FaultLaneResult(baseline_green, baseline_detail, [],
-                               "没有可注入的故障点")
-
     node_repo = _js_test_script(m) is not None
-    runs: list[FaultRun] = []
     with tempfile.TemporaryDirectory(prefix="attest-fault-") as td:
         tmp = Path(td)
         patch = tmp / (fault_inject.NODE_PATCH_NAME if node_repo
@@ -1461,29 +1486,61 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
         src = (fault_inject.node_patch_path() if node_repo
                else fault_inject.python_patch_path())
         if not src.is_file():
-            return FaultLaneResult(baseline_green, baseline_detail, [],
+            return FaultLaneResult(False, "", [],
                                    f"找不到注入补丁：{src}")
         # 补丁拷进临时目录 —— attest 绝不往目标仓库里写补丁。
         shutil.copyfile(src, patch)
+
+        env0 = _fault_lane_env(ws)
+        url = env0.get(db_env_var, "")
+        rows0 = _residual_rows(url, tables) if tables else None
+
+        # 基线：**也加载补丁**，但 `ATTEST_FAULT_SPEC=""` 且不给日志路径 —— 补丁在
+        # 没有规格时 early-return，是文档化的静默 no-op。不加载的话「补丁一加载就把
+        # 宿主搞崩」这类 bug 只会让每个注入跑变红、基线保持绿，5.3 会把用户指向自己
+        # 的应用（那正是规格点名的反目标）。
+        code, out = _run_aggregate(
+            ws, base_cmd, extra,
+            _fault_patch_env(ws, tmp, patch, node_repo,
+                             {fault_inject.ENV_SPEC: ""}),
+            timeout)
+        baseline_green = code == 0
+        baseline_timeout = code == 124
+        fails = _failed_tests_detail(out) or _failed_tests(out)
+        if baseline_timeout:
+            baseline_detail = (f"基线超时：`{base_cmd}` 超过 {timeout}s 没结束"
+                               f"（超时不是红基线；捞回的输出："
+                               f"{' '.join(out.split())[-200:]}）")
+        else:
+            baseline_detail = f"基线（无注入）：`{base_cmd}` 退出码 {code}"
+            if fails:
+                baseline_detail += "；失败用例：" + "；".join(fails[:3])
+            elif not baseline_green and out.strip():
+                baseline_detail += "；" + " ".join(out.split())[-200:]
+
+        rows1 = _residual_rows(url, tables) if tables else None
+        baseline_delta = ({k: rows1[k] - rows0[k] for k in rows1}
+                          if rows0 is not None and rows1 is not None
+                          and set(rows0) == set(rows1) else None)
+
+        if not specs:
+            return FaultLaneResult(baseline_green, baseline_detail, [],
+                                   "没有可注入的故障点",
+                                   baseline_delta=baseline_delta,
+                                   baseline_timeout=baseline_timeout)
+
+        runs: list[FaultRun] = []
+        prev = rows1
         for i, spec in enumerate(specs):
             log = tmp / f"fault-{i}.log"
-            env = _fault_lane_env(ws, {
+            env = _fault_patch_env(ws, tmp, patch, node_repo, {
                 fault_inject.ENV_SPEC: fault_inject.dump_spec([spec]),
                 fault_inject.ENV_LOG: str(log),
             })
-            if node_repo:
-                # **追加**而不是覆盖：宿主自己的 NODE_OPTIONS（例 --max-old-space-size）
-                # 被丢掉就是改变宿主行为。
-                require = f'--require "{patch}"'
-                old_opts = env.get("NODE_OPTIONS", "").strip()
-                env["NODE_OPTIONS"] = f"{old_opts} {require}" if old_opts else require
-            else:
-                old = env.get("PYTHONPATH", "")
-                env["PYTHONPATH"] = (f"{tmp}{os.pathsep}{old}" if old
-                                     else str(tmp))
             code, out = _run_aggregate(ws, base_cmd, extra, env, timeout)
             flog = fault_inject.parse_log(log)
             green = code == 0
+            after = _residual_rows(url, tables) if tables else None
             runs.append(FaultRun(
                 fault_id=spec.id,
                 injected=spec.id in flog.injected,
@@ -1492,14 +1549,17 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
                 unsupported_reason=flog.unsupported.get(spec.id, ""),
                 error_message=(flog.errors.get(spec.id)
                                or flog.errors.get("", "")),
-                detail=_fault_detail(baseline_green, spec, flog, green, out),
+                detail=_fault_detail(baseline_green, spec, flog, green, out,
+                                     baseline_timeout, code == 124),
                 # 每个 run 一份拷贝 —— 共享同一个 dict 的话，改一个 run 的映射会改到全部。
-                rows_before=(dict(rows_before)
-                             if rows_before is not None else None),
-                rows_after=(_residual_rows(env0.get(db_env_var, ""), tables)
-                            if tables else None),
+                # 「之前」是**自己那一遍之前**（第一个故障点是基线后的状态）。
+                rows_before=(dict(prev) if prev is not None else None),
+                rows_after=after,
             ))
-    return FaultLaneResult(baseline_green, baseline_detail, runs)
+            prev = after
+    return FaultLaneResult(baseline_green, baseline_detail, runs,
+                           baseline_delta=baseline_delta,
+                           baseline_timeout=baseline_timeout)
 
 
 # ---------------------------------------------------------------- 健壮性判据（规格 §5）
@@ -1663,13 +1723,28 @@ def _fault_not_measured(key: str, title: str, why: str) -> Check:
     return Check(key, title, "untested", why, evidence_kind="untested")
 
 
+#: 没有故障策略节时三条实测判据共用的原因。`--fault-lane` 不带 `--plan` 也是这条路
+#: —— 那时车道根本不跑，真实原因是「没给计划」，不是「计划里没这一节」。
+_NO_FAULT_SECTION_WHY = (
+    "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点"
+    "（若加了 --fault-lane 却没传 --plan，故障车道不会跑：--fault-lane 必须配合 --plan）")
+
+
+def _lane_baseline_why(lane: FaultLaneResult) -> str:
+    """基线不可用时，三条实测判据共用的原因 —— 超时与红必须分开说。"""
+    if lane.baseline_timeout:
+        return (f"基线超时（{lane.baseline_detail}）⇒ 注入后的结果无法归因到故障点；"
+                f"超时不是红基线，是聚合测试命令没在单次预算内结束")
+    return (f"基线（无注入）已红 ⇒ 注入后的结果无法归因到故障点"
+            f"（{lane.baseline_detail}）；「测试全绿」那条已另行阻塞")
+
+
 def check_fault_tolerated(lane: FaultLaneResult | None, *,
                           section: bool) -> Check:
     """5.3 依赖故障可容忍 —— 实测，按基线归因。"""
     key, title = "fault_tolerated", "依赖故障可容忍"
     if not section:
-        return _fault_not_measured(key, title,
-                                   "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点")
+        return _fault_not_measured(key, title, _NO_FAULT_SECTION_WHY)
     if lane is None:
         return _fault_not_measured(
             key, title,
@@ -1682,10 +1757,7 @@ def check_fault_tolerated(lane: FaultLaneResult | None, *,
             key, title,
             f"故障车道没跑起来（{lane.setup_error}）⇒ 没有可归因的结果")
     if not lane.baseline_green:
-        return _fault_not_measured(
-            key, title,
-            f"基线（无注入）已红 ⇒ 注入后的结果无法归因到故障点"
-            f"（{lane.baseline_detail}）；「测试全绿」那条已另行阻塞")
+        return _fault_not_measured(key, title, _lane_baseline_why(lane))
     if not lane.runs:
         return _fault_not_measured(key, title, "故障车道没有产出任何故障点结果")
 
@@ -1733,8 +1805,7 @@ def check_fault_asserted(lane: FaultLaneResult | None,
     """5.4 故障行为有断言 —— 实测，只对计划里声明「需要断言」的故障点生效。"""
     key, title = "fault_asserted", "故障行为有断言"
     if not section:
-        return _fault_not_measured(key, title,
-                                   "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点")
+        return _fault_not_measured(key, title, _NO_FAULT_SECTION_WHY)
     if lane is None:
         return _fault_not_measured(
             key, title,
@@ -1743,8 +1814,7 @@ def check_fault_asserted(lane: FaultLaneResult | None,
         return _fault_not_measured(
             key, title, f"故障车道没跑起来（{lane.setup_error}）⇒ 没有可判的结果")
     if not lane.baseline_green:
-        return _fault_not_measured(
-            key, title, f"基线（无注入）已红（{lane.baseline_detail}）⇒ 断言无从判")
+        return _fault_not_measured(key, title, _lane_baseline_why(lane) + " ⇒ 断言无从判")
     need = {r.id for r in rows if r.need_assert}
     runs = [r for r in lane.runs if r.fault_id in need]
     if not runs:
@@ -1787,8 +1857,7 @@ def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
     """
     key, title = "no_half_state", "故障后无半成品状态"
     if not section:
-        return _fault_not_measured(key, title,
-                                   "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点")
+        return _fault_not_measured(key, title, _NO_FAULT_SECTION_WHY)
     declared = [r for r in rows if r.table and r.residual]
     if not declared:
         return _fault_not_measured(
@@ -1803,13 +1872,13 @@ def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
         return _fault_not_measured(
             key, title, f"故障车道没跑起来（{lane.setup_error}）⇒ 没有可判的结果")
     if not lane.baseline_green:
-        return _fault_not_measured(
-            key, title, f"基线（无注入）已红（{lane.baseline_detail}）⇒ 无从判残留")
+        return _fault_not_measured(key, title, _lane_baseline_why(lane) + " ⇒ 无从判残留")
 
     db_note = f"查的是测试车道环境变量 {db_env_var} 指向的库"
     bad: list[str] = []
     ok: list[str] = []
     unknown: list[str] = []
+    delta = lane.baseline_delta
     for row in declared:
         run = next((r for r in lane.runs if r.fault_id == row.id), None)
         if run is None or not run.injected:
@@ -1819,21 +1888,24 @@ def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
         # 按（表, 判定）读 —— 同一张表被两个故障点用不同判定声明时，两次测量都要留住。
         # 变量名不能叫 `key`：上面 `key, title = "no_half_state", …` 会被它盖掉。
         rkey = _residual_key(row.table, row.residual)
-        if (before is None or after is None
-                or rkey not in before or rkey not in after):
+        if (before is None or after is None or delta is None
+                or rkey not in before or rkey not in after or rkey not in delta):
             unknown.append(f"{row.id}：表 {row.table} 的行数查不到（{db_note}；"
                            f"没连上库、没装 psql 或表不存在）")
             continue
-        b, a = before[rkey], after[rkey]
-        # R32：两种残留判定**同口径** —— 注入后不得超过注入前。`column:` 要求「零
-        # 命中」会让注入前本来就有中间态行的仓库拿到永久阻塞项，而那些行不是这次
-        # 故障造成的；这条判据问的是「故障有没有造出半成品状态」。
-        good = a <= b
+        b, a, d = before[rkey], after[rkey], delta[rkey]
+        # 按**基线自己的增量**归一：测试套件的正常路径会往表里写行（一个正常的登录
+        # 测试就写一条 refresh token），只比「注入前 vs 注入后」会让所有套件会写的表
+        # 恒判阻塞、而用户无法修复。故障跑只要不比基线那一遍多留就通过；多留一行就是
+        # 真的半成品。两种残留判定同口径（R32）。
+        good = (a - b) <= d
+        net = f"（本故障点净增 {a - b}，基线一遍净增 {d}）"
         if row.residual.strip().lower() == "count":
-            why = f"{row.table} 行数 {b} → {a}" + ("" if good else "（增加了）")
+            why = f"{row.table} 行数 {b} → {a}" + net + (
+                "" if good else "（超出基线增量 ⇒ 留下了半成品行）")
         else:
             why = (f"{row.table} 命中残留判定 {row.residual!r} 的行数 {b} → {a}"
-                   + ("" if good else "（故障后出现了新的中间态）"))
+                   + net + ("" if good else "（超出基线增量 ⇒ 故障后出现了新的中间态）"))
         (ok if good else bad).append(f"{row.id}：{why}")
     if bad:
         return Check(key, title, "fail",

@@ -102,17 +102,59 @@ def test_parses_fault_section() -> None:
 
 
 def test_need_assert_accepts_yes_and_true() -> None:
-    print("\n需要断言：是 / yes / true 视为 True，其余 False")
+    print("\n需要断言：是 / yes / true / y / 需要 / 1 视为 True；否 / no / 空 视为 False")
     plan = _plan(_section([
         "| F1 | http timeout | a.example.com | 降级 | 是 | | |",
         "| F2 | http timeout | a.example.com | 降级 | yes | | |",
         "| F3 | http timeout | a.example.com | 降级 | TRUE | | |",
         "| F4 | http timeout | a.example.com | 降级 | 否 | | |",
         "| F5 | http timeout | a.example.com | 降级 |  | | |",
+        "| F6 | http timeout | a.example.com | 降级 | Y | | |",
+        "| F7 | http timeout | a.example.com | 降级 | 需要 | | |",
+        "| F8 | http timeout | a.example.com | 降级 | 1 | | |",
     ]))
     got = [r.need_assert for r in parse_fault_rows(plan)]
-    expect(got == [True, True, True, False, False],
+    expect(got == [True, True, True, False, False, True, True, True],
            f"need_assert 序列（实际 {got}）")
+    expect(fault_section_errors(plan) == [],
+           f"这些写法都不报红（实际 {fault_section_errors(plan)}）")
+
+
+def test_unrecognized_need_assert_value_is_error() -> None:
+    """I4：未识别的值必须报红 —— 静默当成 False 会**关掉**那条故障点的 5.4，
+    而 5.4 的分母只数声明了的那几条，报出来的绿会夸大测过的东西。"""
+    print("\n需要断言写认不出的值（zzz）：报红，不许静默通过")
+    plan = _plan(_section([
+        "| F1 | http timeout | a.example.com | 降级 | 是 | | |",
+        "| F2 | http timeout | a.example.com | 降级 | zzz | | |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "F2", "需要断言"),
+           f"报红点名 F2 的需要断言列（实际 {errs}）")
+    expect(not _any(errs, "F1", "需要断言"),
+           f"写对了的那一行不报红（实际 {errs}）")
+    expect([r.need_assert for r in parse_fault_rows(plan)] == [True, False],
+           "解析仍按 False 走（判据不会因此崩，但计划核对会拦住）")
+
+
+def test_prose_section_before_table_section() -> None:
+    """I3：关键词命中好几节时挑第一个**确实含表格**的。
+
+    `## 健壮性目标`（散文）+ `## 故障策略`（表）是文档化的常见形态（workflow.md 就
+    宣传了这个关键词集）。只认第一节会拿散文去解析 ⇒ 报一条点名错误章节的
+    「写了节但没数据行」，真正的故障点整节消失，三条实测判据全部未实测。
+    """
+    print("\n先散文后表格：## 健壮性目标 不该遮蔽 ## 故障策略 的真表")
+    plan = _plan("## 健壮性目标\n\n"
+                 "本模块要求在依赖不可用时降级，不许抛错。\n\n"
+                 + _section([
+                     "| F1 | http timeout | billing.internal | 降级为默认额度 | 是 | | |",
+                 ]))
+    rows = parse_fault_rows(plan)
+    expect([r.id for r in rows] == ["F1"],
+           f"解析出真表里的 F1（实际 {[r.id for r in rows]}）")
+    expect(fault_section_errors(plan) == [],
+           f"零报红（实际 {fault_section_errors(plan)}）")
 
 
 def test_missing_section_returns_empty() -> None:
@@ -435,6 +477,8 @@ def main() -> int:
         pass
     test_parses_fault_section()
     test_need_assert_accepts_yes_and_true()
+    test_unrecognized_need_assert_value_is_error()
+    test_prose_section_before_table_section()
     test_missing_section_returns_empty()
     test_document_title_with_keyword_is_not_a_section()
     test_section_without_data_rows_is_error()

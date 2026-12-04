@@ -985,6 +985,41 @@ def test_node_patch_file_write_failed() -> None:
     expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
 
 
+def test_node_patch_file_realpath_match() -> None:
+    """M2：Node 的 file 匹配要过一道 realpath（与 Python 补丁对称）。
+
+    macOS 上 `/var` → `/private/var`：宿主给的路径与 target 差一层时，只做一次
+    `startsWith` 会**静默不注入**（Python 侧实测踩到过，R21(b)）。这里用显式软链
+    把这层差造出来，钉住第二道比对。
+    """
+    print("\nfile write_failed：宿主路径与 target 差一层软链 ⇒ realpath 比对仍命中")
+    log = STATE / "file-real.jsonl"
+    real_dir = STATE / "real-dir"
+    real_dir.mkdir(exist_ok=True)
+    link = STATE / "link-dir"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(real_dir, target_is_directory=True)
+    target = str(real_dir) + "/"
+    victim = link / "victim-real.txt"          # 宿主走软链路径，target 是真路径
+    script = write_script("write-real.js", SCRIPT_WRITE)
+    proc, _ = run_node(script,
+                       spec=spec_of("F9", "file", "write_failed", target),
+                       log=log, args=(str(victim),))
+    parsed = parse_log(log)
+    expect("ERR:EIO" in proc.stdout,
+           f"软链路径也命中 ⇒ 抛 EIO（{proc.stdout.strip()!r}）")
+    expect(not victim.exists(), "目标文件没被写出来")
+    expect(parsed.injected == {"F9"}, f"injected == {{F9}}（实际 {parsed.injected}）")
+    # 不误伤：前缀之外的真路径照常写得进去
+    other = STATE / "outside.txt"
+    proc2, _ = run_node(script,
+                        spec=spec_of("F9b", "file", "write_failed", target),
+                        log=STATE / "file-real-miss.jsonl", args=(str(other),))
+    expect(f"WROTE:{other.name}" in proc2.stdout,
+           f"target 前缀之外的写照常成功（{proc2.stdout.strip()!r}）")
+
+
 def test_node_patch_after_semantics() -> None:
     print("\nafter=1：第一次放行，第二次起注入")
     log = STATE / "after.jsonl"
@@ -1571,6 +1606,7 @@ def main() -> int:
         test_node_patch_no_uncaught_error_without_listener(url)
         test_node_patch_no_late_abort_error_after_destroy(url)
         test_node_patch_file_write_failed()
+        test_node_patch_file_realpath_match()
         test_node_patch_after_semantics()
         test_node_patch_fail_safe_on_bad_spec(url)
         test_node_patch_log_write_failure_is_visible(url)

@@ -252,6 +252,29 @@ def test_errcheck_requires_error_identifier() -> None:
                                               f"（实际 {got[0].kind}）")
 
 
+def test_ts_throw_produces_no_block() -> None:
+    """设计边界：TS 的 `throw` **不产块**（抛出侧不是处理侧，抛出点已由判定点推导的
+    error-path 类覆盖）。这是一条刻意的口径不对称 —— 不钉住的话，将来加一个
+    `ThrowStatement` 分支会静默通过，而 Python 侧 `raise` 是产块的。"""
+    print("\nTS throw：不产块（刻意的设计边界，钉住它）")
+    backend = _find_backend()
+    if backend is None:
+        print("  skip 本机没有可用的 TypeScript 后端")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _write(root, "src/a.ts",
+               "function f() {\n  throw new Error('x');\n}\n")
+        an = extract_error_blocks(root, ["src/a.ts"])
+    expect(an.blocks == [],
+           f"throw 不产块（实际 {[(b.kind, b.start_line) for b in an.blocks]}）")
+    # 对照：Python 侧 raise 产块 —— 两侧的口径差是刻意的，不是漏实现
+    py_blocks, _err = python_error_blocks(
+        "a.py", "def f():\n    raise ValueError('x')\n")
+    expect(len(py_blocks) == 1 and py_blocks[0].kind == "raise",
+           "Python 的 raise 产块（两侧口径差是设计边界）")
+
+
 def test_observable_agrees_across_languages() -> None:
     print("\n可观测性：Python 与 TS/JS 同一份调用必须判成同一个结果")
     backend = _find_backend()
@@ -319,8 +342,102 @@ def test_errcheck_climbs_to_enclosing_guard() -> None:
             continue
         expect(got[0].observable,
                f"{head} 块里有 log ⇒ observable（实际 {got[0].observable}）")
-        expect((got[0].start_line, got[0].end_line) == (2, 4),
-               f"{head} 范围是 2-4（实际 {got[0].start_line}-{got[0].end_line}）")
+        # 范围是**处理体的语句**（`log(err);` 那一行），不含 `if (...) {` 那一行 ——
+        # 条件行在 happy path 上必然执行，含进去 5.1 永远判不出「从未进入」。
+        expect((got[0].start_line, got[0].end_line) == (3, 3),
+               f"{head} 范围是处理体的语句行 3-3（实际 {got[0].start_line}-{got[0].end_line}）")
+
+
+#: 探针模块：三种块形态，测试只走 happy path（错误处理一次都不进）。
+#: `errcheckHit` 反过来 —— 它的错误处理**被**测到，用来钉「不误报」。
+PROBE_SRC = (
+    "function report(e) { return String(e); }\n"
+    "function errcheck(err) {\n"
+    "  if (err !== null) {\n"
+    "    report(err);\n"
+    "    return 1;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "function errcheckHit(err) {\n"
+    "  if (err !== null) {\n"
+    "    report(err);\n"
+    "    return 1;\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "function rejectBlock(x) {\n"
+    "  return Promise.resolve(x).catch((e) => {\n"
+    "    report(e);\n"
+    "    return null;\n"
+    "  });\n"
+    "}\n"
+    "function catchBlock(x) {\n"
+    "  try {\n"
+    "    return JSON.parse(x);\n"
+    "  } catch (err) {\n"
+    "    report(err);\n"
+    "    return null;\n"
+    "  }\n"
+    "}\n"
+    "module.exports = { errcheck, errcheckHit, rejectBlock, catchBlock };\n"
+)
+
+PROBE_TEST = (
+    "const test = require('node:test');\n"
+    "const assert = require('node:assert');\n"
+    "const m = require('./probe.js');\n"
+    "test('happy path only', () => {\n"
+    "  assert.strictEqual(m.errcheck(null), 0);\n"
+    "  assert.strictEqual(m.errcheckHit(new Error('x')), 1);\n"
+    "  assert.ok(m.rejectBlock(1));\n"
+    "  assert.strictEqual(m.catchBlock('{\"a\":1}').a, 1);\n"
+    "});\n"
+)
+
+
+def test_never_entered_blocks_flagged_by_real_node_coverage() -> None:
+    """I1：用 node 的**真实**覆盖率表（不是合成的 cov_record）钉 5.1 的块范围。
+
+    块范围若含条件行 / `.catch(` 行，5.1 的「块里每一行都没被覆盖」永远不成立：
+    node 只把**整行**未覆盖的行算未覆盖，而 `if (err !== null) {` 与 `.catch((e) => {`
+    在 happy path 上一定被执行。范围收到处理体的语句上，才问得出「错误处理有没有被测到」。
+    """
+    print("\n真实 node 覆盖率：从未进入的 errcheck / reject / catch 都必须被 5.1 标记")
+    import shutil
+    import subprocess
+    if not shutil.which("node") or _find_backend() is None:
+        print("  skip 本机没有 node 或没有可用的 TypeScript 后端")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _write(root, "src/probe.js", PROBE_SRC)
+        _write(root, "src/probe.test.js", PROBE_TEST)
+        (root / "package.json").write_text(
+            '{"name":"probe","private":true,"version":"0.0.0"}\n', encoding="utf-8")
+        m = readiness.discover_module(root, "src")
+        proc = subprocess.run(["node", "--experimental-test-coverage", "--test"],
+                              cwd=str(root), capture_output=True, text=True)
+        cov = readiness._merge_coverage(
+            [readiness._parse_cov_rows(proc.stdout + proc.stderr)])
+        c1, _c2 = readiness.check_error_blocks(m, root, cov)
+        an = extract_error_blocks(root, ["src/probe.js"])
+    ev = " ".join(c1.evidence)
+    expect(c1.status == "warn", f"5.1 有发现（实际 {c1.status}：{c1.detail[:60]}）")
+    for kind in ("errcheck", "reject", "catch"):
+        expect(f" {kind} " in ev, f"从未进入的 {kind} 块被标记（证据：{ev[:160]}）")
+    # 范围的边界：只含处理体的语句行，不含 `if (err !== null) {` / `.catch((e) => {`
+    for b in an.blocks:
+        if b.kind == "errcheck" and b.start_line == 4:      # errcheck 的 then 分支
+            expect((b.start_line, b.end_line) == (4, 5),
+                   f"errcheck 范围是处理体语句行 4-5（实际 {b.start_line}-{b.end_line}）")
+        if b.kind == "reject":
+            expect((b.start_line, b.end_line) == (18, 19),
+                   f"reject 范围是回调体语句行 18-19（实际 {b.start_line}-{b.end_line}）")
+    # 反向：被测到的那个 errcheck（errcheckHit，语句行 11-12）不许被标记（否则就是误报）
+    hit = [b for b in an.blocks if b.kind == "errcheck" and b.start_line == 11]
+    expect(len(hit) == 1 and f"probe.js:{hit[0].start_line}-{hit[0].end_line}" not in ev,
+           f"被测到的 errcheck 不被标记（证据：{ev[:200]}）")
 
 
 def test_unreadable_or_missing_inputs_do_not_claim_l3() -> None:
@@ -415,9 +532,11 @@ def main() -> int:
     test_ts_no_backend_degrades_to_l2()
     test_ts_no_backend_keeps_python_blocks()
     test_ts_catch_block_via_backend()
+    test_ts_throw_produces_no_block()
     test_errcheck_requires_error_identifier()
     test_observable_agrees_across_languages()
     test_errcheck_climbs_to_enclosing_guard()
+    test_never_entered_blocks_flagged_by_real_node_coverage()
     test_unreadable_or_missing_inputs_do_not_claim_l3()
     test_observable_word_tables_match()
     test_dataclasses_have_briefed_fields()

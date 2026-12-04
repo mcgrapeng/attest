@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""计划里「故障策略」节的解析回归测试。
+
+盯五件事：
+
+1. **表头认列** —— 列名说了算，不按列数猜；`need_assert` 只认 是 / yes / true。
+2. **缺节不是错** —— 没有这一节 ⇒ 空列表、零报红（全部判未实测，不是红）。
+3. **报红清单** —— 写了节没数据行、id 重复、target 不合法、期望行为为空、
+   检查状态表与残留判定只填一边、残留判定格式不认识。
+4. **字段名与 `fault_inject.compile_spec` 对齐** —— `asdict(FaultRow)` 直接
+   能喂进 `compile_spec`，名字不一致会让每一行都报红。
+5. **解析器不崩** —— `validate_target` 的 db 分支对超长数字串会抛 ValueError，
+   这里必须接住并转成一行报红，不能让 `parse_plan` 的调用方崩掉。
+
+    python3 skills/attest/scripts/test_fault_plan_section.py
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from fault_inject import compile_spec  # noqa: E402
+from req_plan import (  # noqa: E402
+    FaultRow,
+    fault_section_errors,
+    parse_fault_rows,
+    parse_plan,
+)
+
+FAILURES: list[str] = []
+
+HEADER = ("| 故障点 id | 注入方式 | target | 期望行为 | 需要断言 "
+          "| 检查状态表 | 残留判定 |\n"
+          "| --- | --- | --- | --- | --- | --- | --- |\n")
+
+# 规格 §7 的示例表
+EXAMPLE = """## 故障策略
+
+| 故障点 id | 注入方式 | target | 期望行为 | 需要断言 | 检查状态表 | 残留判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| F1 | http timeout | billing.internal | 降级为默认额度，不向上抛错 | 是 | | |
+| F2 | db query_failed | 5432 | 事务回滚，无半写行 | 是 | refresh_token | count |
+| F3 | file write_failed | /var/lib/app/state | 退出码非 0，不吞错误 | 否 | | |
+"""
+
+
+def expect(cond: bool, label: str) -> None:
+    print(f"  {'ok  ' if cond else 'FAIL'} {label}")
+    if not cond:
+        FAILURES.append(label)
+
+
+def _section(rows: list[str]) -> str:
+    return "## 故障策略\n\n" + HEADER + "".join(r + "\n" for r in rows)
+
+
+def _plan(body: str):
+    tmp = tempfile.mkdtemp()
+    p = Path(tmp) / "plan.md"
+    p.write_text("# 测试计划\n\n" + body, encoding="utf-8")
+    return parse_plan(p)
+
+
+def _any(errs: list[str], *needles: str) -> bool:
+    return any(all(n in e for n in needles) for e in errs)
+
+
+# ---------------------------------------------------------------- 解析
+
+
+def test_parses_fault_section() -> None:
+    print("\n故障策略节：三行按表头认列")
+    plan = _plan(EXAMPLE)
+    rows = parse_fault_rows(plan)
+    expect(len(rows) == 3, f"解析出 3 行（实际 {len(rows)}）")
+    expect([r.id for r in rows] == ["F1", "F2", "F3"],
+           f"id 是 F1/F2/F3（实际 {[r.id for r in rows]}）")
+    if len(rows) != 3:
+        return
+    expect(all(isinstance(r, FaultRow) for r in rows), "每行都是 FaultRow")
+    expect(rows[0].inject == "http timeout",
+           f"F1 的 inject（实际 {rows[0].inject!r}）")
+    expect(rows[0].target == "billing.internal",
+           f"F1 的 target（实际 {rows[0].target!r}）")
+    expect(rows[0].expect == "降级为默认额度，不向上抛错",
+           f"F1 的 expect（实际 {rows[0].expect!r}）")
+    expect(rows[1].need_assert is True, "F2 的 need_assert 为 True")
+    expect(rows[1].table == "refresh_token",
+           f"F2 的 table（实际 {rows[1].table!r}）")
+    expect(rows[1].residual == "count",
+           f"F2 的 residual（实际 {rows[1].residual!r}）")
+    expect(rows[2].need_assert is False, "F3 的 need_assert 为 False")
+    expect(rows[2].table == "" and rows[2].residual == "",
+           f"F3 的 table/residual 都是空（实际 {rows[2].table!r}/{rows[2].residual!r}）")
+    errs = fault_section_errors(plan)
+    expect(errs == [], f"合规节零报红（实际 {errs}）")
+
+
+def test_need_assert_accepts_yes_and_true() -> None:
+    print("\n需要断言：是 / yes / true 视为 True，其余 False")
+    plan = _plan(_section([
+        "| F1 | http timeout | a.example.com | 降级 | 是 | | |",
+        "| F2 | http timeout | a.example.com | 降级 | yes | | |",
+        "| F3 | http timeout | a.example.com | 降级 | TRUE | | |",
+        "| F4 | http timeout | a.example.com | 降级 | 否 | | |",
+        "| F5 | http timeout | a.example.com | 降级 |  | | |",
+    ]))
+    got = [r.need_assert for r in parse_fault_rows(plan)]
+    expect(got == [True, True, True, False, False],
+           f"need_assert 序列（实际 {got}）")
+
+
+def test_missing_section_returns_empty() -> None:
+    print("\n没有故障策略节：不报错，全部判未实测")
+    plan = _plan("## 不变式\n\n"
+                 "| 编号 | 不变式 | 钉在哪 |\n| --- | --- | --- |\n"
+                 "| I1 | 空值当默认值 | src/a.test.ts:1 |\n")
+    expect(parse_fault_rows(plan) == [], "parse_fault_rows 返回 []")
+    expect(fault_section_errors(plan) == [],
+           f"fault_section_errors 返回 []（实际 {fault_section_errors(plan)}）")
+
+
+def test_section_without_data_rows_is_error() -> None:
+    print("\n写了节但没数据行：报红")
+    plan = _plan("## 故障策略\n\n" + HEADER)
+    errs = fault_section_errors(plan)
+    expect(parse_fault_rows(plan) == [], "parse_fault_rows 返回 []")
+    expect(_any(errs, "写了节但没数据行"),
+           f"报红点名「写了节但没数据行」（实际 {errs}）")
+
+
+def test_placeholder_rows_are_not_data() -> None:
+    print("\n模板占位行不算数据行")
+    plan = _plan(_section([
+        "| <待填> | <待填> | <待填> | <待填> | <待填> | <待填> | <待填> |",
+    ]))
+    expect(parse_fault_rows(plan) == [], "占位行被跳过")
+    expect(_any(fault_section_errors(plan), "写了节但没数据行"),
+           "只剩占位行 ⇒ 报红没数据行")
+
+
+def test_section_inside_code_fence_is_ignored() -> None:
+    print("\n代码围栏里的示例表不是真数据")
+    plan = _plan("## 说明\n\n```markdown\n" + EXAMPLE + "```\n")
+    expect(parse_fault_rows(plan) == [], "围栏里的节被跳过")
+    expect(fault_section_errors(plan) == [], "围栏里的节不报红")
+
+
+# ---------------------------------------------------------------- 报红
+
+
+def test_duplicate_id_is_error() -> None:
+    print("\n故障点 id 重复：报红")
+    plan = _plan(_section([
+        "| F1 | http timeout | a.example.com | 降级 | 是 | | |",
+        "| F1 | db query_failed | 5432 | 回滚 | 否 | | |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "F1", "重复"),
+           f"报红点名重复的 id（实际 {errs}）")
+
+
+def test_empty_expect_is_error() -> None:
+    print("\n期望行为为空：报红")
+    plan = _plan(_section([
+        "| F1 | http timeout | a.example.com | | 是 | | |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "F1", "expect"),
+           f"报红点名 F1 的 expect 列（实际 {errs}）")
+
+
+def test_bad_target_is_error() -> None:
+    print("\ntarget 不合法：报红（复用 validate_target）")
+    plan = _plan(_section([
+        "| F1 | http timeout | *.example.com | 降级 | 是 | | |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "F1", "target"),
+           f"报红点名 F1 的 target 列（实际 {errs}）")
+
+
+def test_huge_db_target_does_not_crash() -> None:
+    print("\n超长 db target：validate_target 抛异常也要变成一行报红")
+    plan = _plan(_section([
+        f"| F1 | db query_failed | {'9' * 5000} | 回滚 | 是 | | |",
+    ]))
+    try:
+        errs = fault_section_errors(plan)
+    except Exception as e:  # noqa: BLE001
+        expect(False, f"fault_section_errors 抛了异常：{type(e).__name__}: {e}")
+        return
+    expect(_any(errs, "F1", "target"),
+           f"报红点名 F1 的 target 列（实际 {errs}）")
+
+
+def test_residual_without_table_is_error() -> None:
+    print("\n残留判定填了但检查状态表空着：报红")
+    plan = _plan(_section([
+        "| F1 | db query_failed | 5432 | 回滚 | 是 | | count |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "F1", "残留判定"),
+           f"报红点名 F1 的残留判定列（实际 {errs}）")
+
+
+def test_table_without_residual_is_error() -> None:
+    print("\n检查状态表填了但残留判定空着：报红")
+    plan = _plan(_section([
+        "| F1 | db query_failed | 5432 | 回滚 | 是 | refresh_token | |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "F1", "残留判定"),
+           f"报红点名 F1 的残留判定列（实际 {errs}）")
+
+
+def test_bad_residual_format_is_error() -> None:
+    print("\n残留判定格式不认识：报红")
+    plan = _plan(_section([
+        "| F1 | db query_failed | 5432 | 回滚 | 是 | refresh_token | rows |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "格式不认识"),
+           f"报红点名格式不认识（实际 {errs}）")
+
+
+def test_column_residual_format_is_accepted() -> None:
+    print("\ncolumn:<列>=<值集合> 是合法的残留判定")
+    plan = _plan(_section([
+        "| F1 | db query_failed | 5432 | 回滚 | 是 | refresh_token "
+        "| column:status=pending,writing |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(errs == [], f"column: 形态不报红（实际 {errs}）")
+    rows = parse_fault_rows(plan)
+    expect(rows and rows[0].residual == "column:status=pending,writing",
+           f"residual 原样保留（实际 {rows[0].residual if rows else None!r}）")
+
+
+# ---------------------------------------------------------------- 节识别
+
+
+def test_fault_heading_is_its_own_kind() -> None:
+    print("\n标题识别：「故障策略」只命中 fault 类，不混节")
+    plan = _plan(EXAMPLE)
+    expect("fault" in plan.sections, "fault 类被认出来")
+    expect(plan.mixed_sections == [],
+           f"「故障策略」不混节（实际 {plan.mixed_sections}）")
+
+
+def test_covering_in_the_title_mixes_sections() -> None:
+    print("\n「故障覆盖策略」同时命中 matrix 与 fault ⇒ 混节报红")
+    plan = _plan(EXAMPLE.replace("## 故障策略", "## 故障覆盖策略"))
+    expect(len(plan.mixed_sections) == 1,
+           f"混节被记下来（实际 {plan.mixed_sections}）")
+
+
+def test_default_heading_is_not_a_fault_section() -> None:
+    print("\n「Default」里的 fault 不该把普通标题认成故障节")
+    plan = _plan("## Default 行为\n\n"
+                 "| 编号 | 不变式 | 钉在哪 |\n| --- | --- | --- |\n"
+                 "| I1 | 空值当默认值 | src/a.test.ts:1 |\n")
+    expect("fault" not in plan.sections, "Default 标题没被认成 fault")
+    expect(parse_fault_rows(plan) == [], "没有故障行")
+
+
+# ---------------------------------------------------------------- 桥接
+
+
+def test_rows_bridge_into_compile_spec() -> None:
+    print("\nFaultRow 的字段名与 compile_spec 吃的键名一致")
+    plan = _plan(EXAMPLE)
+    rows = parse_fault_rows(plan)
+    dicts = [asdict(r) for r in rows]
+    expect(all({"id", "inject", "target", "expect"} <= set(d) for d in dicts),
+           f"四个键都在（实际 {sorted(dicts[0]) if dicts else None}）")
+    specs, errs = compile_spec(dicts)
+    expect(errs == [], f"compile_spec 零报红（实际 {errs}）")
+    expect([s.id for s in specs] == ["F1", "F2", "F3"],
+           f"编译出三条规格（实际 {[s.id for s in specs]}）")
+    expect([(s.kind, s.mode) for s in specs]
+           == [("http", "timeout"), ("db", "query_failed"),
+               ("file", "write_failed")],
+           f"kind/mode 拆对（实际 {[(s.kind, s.mode) for s in specs]}）")
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+    test_parses_fault_section()
+    test_need_assert_accepts_yes_and_true()
+    test_missing_section_returns_empty()
+    test_section_without_data_rows_is_error()
+    test_placeholder_rows_are_not_data()
+    test_section_inside_code_fence_is_ignored()
+    test_duplicate_id_is_error()
+    test_empty_expect_is_error()
+    test_bad_target_is_error()
+    test_huge_db_target_does_not_crash()
+    test_residual_without_table_is_error()
+    test_table_without_residual_is_error()
+    test_bad_residual_format_is_error()
+    test_column_residual_format_is_accepted()
+    test_fault_heading_is_its_own_kind()
+    test_covering_in_the_title_mixes_sections()
+    test_default_heading_is_not_a_fault_section()
+    test_rows_bridge_into_compile_spec()
+    print()
+    if FAILURES:
+        print(f"{len(FAILURES)} 项失败:")
+        for f in FAILURES:
+            print(f"  - {f}")
+        return 1
+    print("全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

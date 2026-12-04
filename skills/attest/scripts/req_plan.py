@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from decision_points import (  # noqa: E402
     DpAnalysis, HIGH_RISK_KINDS, analyze_files, dp_key,
 )
+from fault_inject import KINDS as FAULT_KINDS, validate_target  # noqa: E402
 
 # ---------------------------------------------------------------- 常量
 
@@ -796,6 +797,10 @@ def parse_plan(path: Path) -> Plan:
                 kinds.append("lane")
             if "不判定" in low:
                 kinds.append("notjudged")
+            # 故障策略节（见文件末尾的「故障策略」块）。ASCII 词要词首边界 ——
+            # 否则 "Default 行为" 里的 "fault" 会把普通标题认成故障节并混节报红。
+            if _FAULT_HEADING_RE.search(line):
+                kinds.append("fault")
             # 「## 新建能力（先论证不能复用）」这类标题里天然带"复用"，
             # 不算混节 —— 把 reuse 从 newcap 标题里摘掉。
             if "newcap" in kinds and "reuse" in kinds:
@@ -975,6 +980,193 @@ def _parse_not_judged_section(plan: Plan) -> None:
             continue
         owned.add(item)
     plan.not_judged_missing = [i for i in NOT_JUDGED_ITEMS if i not in owned]
+
+
+# ---------------------------------------------------------------- 故障策略
+#
+# 计划的「故障策略」节是故障注入的唯一权威源（规格 §7）。这一节**独立解析**，
+# 不走上面的通用表格机制 —— 它的表头（「注入方式」「残留判定」…）不在表头
+# 词表里，走通用机制会把表头当数据行。列按**列名**认，不按列数猜。
+
+
+# 认这一节的标题关键词。ASCII 词要词首边界（见 parse_plan 里的注释）。
+_FAULT_HEADING_RE = re.compile(r"故障|健壮|\b(?:fault|robust)", re.IGNORECASE)
+
+# 列名 → 这列叫什么。ASCII 别名要求整格相等（否则 "residual" 里的 "id"
+# 会把残留判定列认成 id 列）；中文别名按子串认。
+_FAULT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("id", ("故障点id", "故障点", "id")),
+    ("inject", ("注入方式", "inject", "注入")),
+    ("target", ("target", "匹配目标", "目标")),
+    ("expect", ("期望行为", "expect", "期望")),
+    ("need_assert", ("需要断言", "need_assert", "断言")),
+    ("table", ("检查状态表", "状态表", "table")),
+    ("residual", ("残留判定", "残留", "residual")),
+)
+
+# 残留判定的两种合法写法（规格 §5.5）：count / column:<列>=<值1,值2>
+_RESIDUAL_COLUMN_RE = re.compile(r"^column:([^=\s]+)=(\S.*)$")
+
+
+@dataclass
+class FaultRow:
+    """「故障策略」表的一行。
+
+    `id` / `inject` / `target` / `expect` 四个字段名与 `fault_inject.compile_spec`
+    吃的键名一致 —— 后续任务用 `dataclasses.asdict` 直接桥接。
+    """
+
+    id: str = ""
+    inject: str = ""
+    target: str = ""
+    expect: str = ""
+    need_assert: bool = False
+    table: str = ""
+    residual: str = ""
+
+
+def _fault_section_lines(plan: Plan) -> list[str] | None:
+    """故障策略节的正文行；没有这一节返回 None。代码围栏里的示例不算。"""
+    lines = plan.text.splitlines()
+    in_fence = False
+    start = None
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if ln.startswith("#") and _FAULT_HEADING_RE.search(ln):
+            start = i
+            break
+    if start is None:
+        return None
+    level = len(lines[start]) - len(lines[start].lstrip("#"))
+    body: list[str] = []
+    in_fence = False
+    for ln in lines[start + 1:]:
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if ln.startswith("#") and len(ln) - len(ln.lstrip("#")) <= level:
+            break                       # 同级或更高级的标题 ⇒ 换节了
+        body.append(ln)
+    return body
+
+
+def _fault_table(plan: Plan) -> tuple[list[str], list[list[str]]]:
+    """这一节里那张表：(表头格, 数据行)。占位行与分隔行不算数据。"""
+    body = _fault_section_lines(plan)
+    if body is None:
+        return [], []
+    rows: list[list[str]] = []
+    for ln in body:
+        m = _ROW_RE.match(ln)
+        if not m:
+            if rows and ln.strip():
+                break                   # 表结束了（散文 / 下一张表）
+            continue
+        cells = [c.strip() for c in m.group(1).split("|")]
+        if not cells or all(set(c) <= set("-: =") for c in cells):
+            continue                   # 分隔行 / 全空行
+        if any("<待填" in c or "待填" in c for c in cells):
+            continue                   # 模板占位行不是数据
+        rows.append(cells)
+    if not rows:
+        return [], []
+    return rows[0], rows[1:]
+
+
+def _fault_columns(header: list[str]) -> dict[str, int]:
+    """表头 ⇒ {列名: 第几列}。一格只归一列，先到先得。"""
+    cols: dict[str, int] = {}
+    taken: set[int] = set()
+    for name, aliases in _FAULT_COLUMNS:
+        for i, c in enumerate(header):
+            if i in taken:
+                continue
+            cell = re.sub(r"\s+", "", c).lower()
+            if any(cell == a if a.isascii() else a in cell for a in aliases):
+                cols[name] = i
+                taken.add(i)
+                break
+    return cols
+
+
+def _fault_cell(row: list[str], i: int | None) -> str:
+    return row[i] if i is not None and 0 <= i < len(row) else ""
+
+
+def _fault_need_assert(cell: str) -> bool:
+    """需要断言：是 / yes / true 视为 True。"""
+    return cell.strip().lower() in ("是", "yes", "true")
+
+
+def _fault_residual_ok(raw: str) -> bool:
+    """残留判定只有两种合法写法。"""
+    return raw == "count" or bool(_RESIDUAL_COLUMN_RE.match(raw))
+
+
+def parse_fault_rows(plan: Plan) -> list[FaultRow]:
+    """计划里的故障策略行。计划里没有这一节（或表头认不出列）⇒ 空列表。"""
+    header, rows = _fault_table(plan)
+    cols = _fault_columns(header)
+    if not cols:
+        return []
+    return [FaultRow(
+        id=_fault_cell(row, cols.get("id")),
+        inject=_fault_cell(row, cols.get("inject")),
+        target=_fault_cell(row, cols.get("target")),
+        expect=_fault_cell(row, cols.get("expect")),
+        need_assert=_fault_need_assert(_fault_cell(row, cols.get("need_assert"))),
+        table=_fault_cell(row, cols.get("table")),
+        residual=_fault_cell(row, cols.get("residual")),
+    ) for row in rows]
+
+
+def fault_section_errors(plan: Plan) -> list[str]:
+    """故障策略节的报红列表（规格 §7 的核对规则表）。没有这一节 ⇒ 空列表。
+
+    「故障点 id 在计划里但规格编译不出」那条由 `fault_inject.compile_spec`
+    报 —— 它逐列把不合法的原因写出来，这里不重复报。
+    """
+    if _fault_section_lines(plan) is None:
+        return []
+    rows = parse_fault_rows(plan)
+    if not rows:
+        return ["故障策略：写了节但没数据行"]
+    errors: list[str] = []
+    seen: set[str] = set()
+    for r in rows:
+        label = f"故障策略：故障点 {r.id}" if r.id else "故障策略：id 为空的行"
+        if r.id and r.id in seen:
+            errors.append(f"{label}：id 与前面的故障点重复")
+        seen.add(r.id)
+
+        kind = r.inject.split()[0] if r.inject.split() else ""
+        if kind in FAULT_KINDS:
+            try:
+                bad = validate_target(kind, r.target)
+            except (ValueError, OverflowError) as e:
+                # validate_target 的 db 分支 int() 无保护（超长数字串会抛）
+                bad = f"target 校验不了（{e}）"
+            if bad:
+                errors.append(f"{label}：target 列不合法 —— {bad}")
+
+        if not r.expect:
+            errors.append(f"{label}：expect（期望行为）列为空"
+                          f" —— 写不出期望就不是一条判据")
+
+        if r.table and not r.residual:
+            errors.append(f"{label}：检查状态表填了但残留判定为空")
+        if r.residual and not r.table:
+            errors.append(f"{label}：残留判定填了但检查状态表为空")
+        if r.residual and not _fault_residual_ok(r.residual):
+            errors.append(f"{label}：残留判定格式不认识（{r.residual!r}）"
+                          f" —— 只认 count 或 column:<列>=<值1,值2>")
+    return errors
 
 
 # ---------------------------------------------------------------- 校验

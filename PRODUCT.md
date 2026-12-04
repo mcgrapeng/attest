@@ -58,13 +58,27 @@ a fixed list of what the tool refuses to judge.
 
 ## Capabilities and Constraints
 
-- 20 criteria, each of them measured, a static signal, not measured, or
+- 25 criteria, each of them measured, a static signal, not measured, or
   explicitly not judged. A static signal can never support a pass on its own.
 - The threshold belongs to the repository: the repo's own coverage gate is
   driven and judged by its exit code; generic thresholds are a fallback and do
   not block by default.
 - "Cannot run" is never "below the bar" — setup errors are judged *not
   measured*, with the missing precondition named.
+- The fault lane is explicit opt-in: it runs the repository's own aggregate test
+  command once with no injection and once per fault point the plan declares, so it
+  costs fault points + 1 full test runs. Without the flag the three fault criteria
+  are *not measured* and do not block.
+- Fault injection is in-process interception, so the evidence is medium strength:
+  what gets injected is a fake fault, not equivalent to a real network outage or a
+  stopped container. The report names the method on every line and never summarises
+  the dimension as "the system is robust".
+- The two error-path criteria are warnings, not blockers: a coverage gap is not a
+  contract violation, and failing on one would turn almost every repository red.
+- Robustness is not availability. The eight things the tool refuses to judge stay
+  exactly as they were — availability still means whether the running service is up,
+  while robustness is how the code behaves when a dependency fails, which is now
+  reported as per-fault-point evidence.
 - The child process environment is allowlisted; credential prefixes
   (`NPM_*`, `PIP_*`, `UV_*`, …) are not passed through and `NODE_AUTH_TOKEN`
   is explicitly denied.
@@ -104,7 +118,7 @@ direction. Confirm or correct before new visual work.*
   behaviour evals, a security scan with a rule-level allowlist, and a README
   consistency guard — every number quoted in the README comes from one of
   these commands.
-- **Criteria reference**: the 20 criteria, the four
+- **Criteria reference**: the 25 criteria, the four
   evidence kinds, the language matrix.
 - **Absences future work must not fabricate:** no user count, no testimonials,
   no named adopters, no benchmark numbers, no production-readiness claim. The

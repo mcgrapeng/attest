@@ -233,7 +233,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.34
+      - uses: mcgrapeng/attest@v0.1.35
         with:
           module: src/auth
 ```
@@ -269,6 +269,7 @@ The switches you are most likely to need:
 | `--dry-run` | List the repository scripts that *would* run, and run nothing |
 | `--min-line-coverage`, `--min-branch-coverage` | Fallback coverage bars, used only when the repository has no coverage gate of its own |
 | `--mutation-check` | Break the source and check that the tests catch it (copies your code first, so your tree is untouched) |
+| `--fault-lane` | Run the aggregate fault lane: one no-injection baseline plus one full run of your repository's own aggregate test command per fault point declared in the plan's fault-policy section. **Explicit opt-in** — it costs fault points + 1 full test runs, and without it the three fault criteria are *not measured* and do not block |
 | `--self-check` | Reverse verification: inject a known defect into a copy and prove the criteria turn red (your repository is not touched) |
 
 Three more switches belong to the decision-point engine (the fourth, `--plan`, is
@@ -394,13 +395,28 @@ than buried in a document:
 - **The mutation-based checks only run when you ask.** `--mutation-check` and
   `--discriminating auto|quick|full` copy your code and break it on purpose, which
   is worth the time only when you want the proof.
+- **The fault lane only runs when you ask.** `--fault-lane` runs your repository's
+  own aggregate test command once with no injection and once per declared fault
+  point, so it costs fault points + 1 full test runs; without the flag the three
+  fault criteria are *not measured* and do not block.
+- **Fault injection is in-process interception, so the evidence is medium
+  strength.** What gets injected is a *fake* fault: it is not equivalent to a real
+  network outage or a stopped container, and every line of the report names the
+  method. Tolerating an injected fault is evidence about your degradation path — it
+  is not proof that the system survives a real incident, and the report never
+  summarises it as "the system is robust".
+- **The two error-path criteria are warnings, not blockers.** An error path that no
+  test ever reached, and an error-handling block with no log, report or metric call
+  inside it, are coverage gaps rather than contract violations: failing on them
+  would turn almost every repository red at once, so the report names the positions
+  and the counts and leaves the call to whoever owns the module.
 - **It reads TS/JS and Python.** For Rust and Go it stops at the plan.
 - **Exit code 0 means "no blocking item and the key criterion was measured".** It
   is not a delivery verdict; that is what the name means.
 
 ## Status
 
-**Actively developed. Released as `v0.1.34`.** The criteria and the skill
+**Actively developed. Released as `v0.1.35`.** The criteria and the skill
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
@@ -446,7 +462,9 @@ file** — `new` creates it, `upgrade` and `assign --apply` rewrite it —
 `req_plan.py scaffold` writes test files under `--out-dir` (which defaults to the
 repository root), and `baseline` and `reconcile` write comparison scripts to `--out`
 (which defaults to `scripts/`). `--self-check` and `--mutation-check` copy your code
-into a temporary directory first, so they leave your working tree alone.
+into a temporary directory first, and `--fault-lane` copies its injection patch into
+a temporary directory and deletes it when the lane finishes — none of the three
+writes into your repository.
 
 **Does it replace my coverage dashboard?**
 No, it reads it. attest drives your repository's own coverage gate and reports

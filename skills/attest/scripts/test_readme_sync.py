@@ -84,6 +84,17 @@ _WRITE_FUNCS = {
     "shutil.copytree", "shutil.copymode", "shutil.copystat",
 }
 
+#: **显式豁免**：只在**临时目录**里暂存、退出即删、不碰用户仓库的两个调用。
+#:
+#: `run_fault_lane` 必须把注入补丁拷进临时目录（全局约束：补丁与规格不写目标仓库，
+#: 简报第 4 步也强制要求），`tempfile.TemporaryDirectory` 的 `with` 退出即删 —— 这两个
+#: 调用是那条约束的**实现本身**，不是「往用户仓库写东西」。
+#:
+#: 豁免必须写在这里而不是靠「名字不在名单里」的漏网：`copyfile` / `TemporaryDirectory`
+#: 都不在 `_WRITE_METHODS` / `_WRITE_FUNCS` 里，闸门会**看不见**它们 ⇒ 绿色不再意味着
+#: 它声称的东西。列出来之后，闸门的绿色 = 「除这两个临时目录调用外没有写盘」。
+_TEMP_ONLY = frozenset({"tempfile.TemporaryDirectory", "shutil.copyfile"})
+
 
 def _write_hits(node) -> list[str]:
     """节点树里所有写盘调用（`["write_text()@123", …]`；空列表 = 不写盘）。"""
@@ -93,10 +104,12 @@ def _write_hits(node) -> list[str]:
             continue
         f = n.func
         if isinstance(f, ast.Attribute):
+            dotted = ast.unparse(f)
+            if dotted in _TEMP_ONLY:
+                continue          # 显式豁免：仅临时目录，退出即删，不碰用户仓库
             if f.attr in _WRITE_METHODS:
                 hits.append(f"{f.attr}()@{n.lineno}")
             elif f.attr in ("remove", "replace", "rename", "move", "copy", "write"):
-                dotted = ast.unparse(f)
                 if dotted in _WRITE_FUNCS:
                     hits.append(f"{dotted}()@{n.lineno}")
         elif isinstance(f, ast.Name) and f.id == "open":
@@ -108,6 +121,22 @@ def _write_hits(node) -> list[str]:
             if set(mode) & set("wax+"):
                 hits.append(f"open({mode!r})@{n.lineno}")
     return hits
+
+
+def _temp_only_hits(node) -> list[str]:
+    """被 `_TEMP_ONLY` 显式豁免的调用点（`["shutil.copyfile()@519", …]`）。
+
+    豁免必须**看得见**：闸门放过它们，但把它们列出来钉住 —— 有人新增一个临时目录
+    写盘调用时这里会红，而不是悄悄多一条看不见的写盘路径。
+    """
+    out: list[str] = []
+    for n in ast.walk(node):
+        if not isinstance(n, ast.Call) or not isinstance(n.func, ast.Attribute):
+            continue
+        dotted = ast.unparse(n.func)
+        if dotted in _TEMP_ONLY:
+            out.append(f"{dotted}()@{n.lineno}")
+    return out
 
 
 def _cli_commands(src: str) -> dict[str, str]:
@@ -444,10 +473,18 @@ def main() -> int:
         expect(named == set(writers),
                f"{label} 点名的写盘命令与代码一致（说的 {sorted(named)}，"
                f"代码 {sorted(writers)}）")
-    # readiness.py 的「不改你的仓库」是**静态**成立的，不是「跑一次没发现」
-    ready_hits = _write_hits(ast.parse(
-        (SKILL_DIR / "scripts" / "readiness.py").read_text(encoding="utf-8")))
-    expect(not ready_hits, f"readiness.py 源码里没有写盘调用（实际 {ready_hits}）")
+    # readiness.py 的「不改你的仓库」是**静态**成立的，不是「跑一次没发现」。
+    # 故障车道要在临时目录里暂存补丁 ⇒ 那两个调用（`tempfile.TemporaryDirectory` /
+    # `shutil.copyfile`）显式豁免，并且**列出来钉住**：闸门的绿色 = 「除这两个临时目录
+    # 调用外没有写盘」，新增任何别的写盘调用（哪怕同样不在名单里）都会在这里变红。
+    ready_tree = ast.parse(
+        (SKILL_DIR / "scripts" / "readiness.py").read_text(encoding="utf-8"))
+    ready_hits = _write_hits(ready_tree)
+    expect(not ready_hits,
+           f"readiness.py 除临时目录豁免外没有写盘调用（实际 {ready_hits}）")
+    temp_hits = _temp_only_hits(ready_tree)
+    expect(sorted({h.split("()@")[0] for h in temp_hits}) == sorted(_TEMP_ONLY),
+           f"readiness.py 的写盘只来自那两个临时目录豁免（实际 {temp_hits}）")
 
     print("\nREADME 用到的资源文件都存在")
     for asset in ("skills/attest/assets/hero.png",

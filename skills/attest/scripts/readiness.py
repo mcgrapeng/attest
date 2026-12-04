@@ -1225,17 +1225,38 @@ def _run_aggregate(ws: Path, cmd: str, extra: list[str],
 
     复合脚本（`xo && node --test`）整条交给 shell —— 故障车道要的就是"整条跑"，
     拆开挑一段跑等于换了一条命令。
+
+    **超时必须杀整个进程组**：只杀 `/bin/sh` 会把 node / vitest / pytest 留成孤儿 ——
+    这条车道本来就会造出「客户端没有超时」这种典型挂起，每个超时的故障点都可能留下
+    一整套注入过的测试套件在后台跑，占着日志文件与 fixture 的端口，后续故障点会被干扰。
     """
     import shlex
+    import signal
+    posix = os.name == "posix"
     full = cmd + "".join(" " + shlex.quote(a) for a in extra)
     try:
-        r = subprocess.run(["/bin/sh", "-c", full], cwd=ws, capture_output=True,
-                           text=True, encoding="utf-8", timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return 124, f"聚合测试命令超时（{timeout}s）"
+        proc = subprocess.Popen(["/bin/sh", "-c", full], cwd=ws,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", env=env,
+                                start_new_session=posix)
     except FileNotFoundError as e:
         return 127, f"聚合测试命令跑不起来（{e.filename}）"
-    return r.returncode, r.stdout + r.stderr
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if posix:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)     # 整组：sh + node/vitest/pytest
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            out, _ = proc.communicate(timeout=10)       # 收尸，顺带捞回已产出的输出
+        except Exception:
+            out = ""
+        return 124, f"聚合测试命令超时（{timeout}s）"
+    return proc.returncode, out or ""
 
 
 def _fault_error_key(msg: str) -> tuple[str, str] | None:
@@ -1306,16 +1327,18 @@ def _residual_rows(url: str, tables: dict[str, str]) -> dict[str, int] | None:
         return None
     out: dict[str, int] = {}
     for table, residual in sorted(tables.items()):
-        where = _residual_where(residual or "count")
-        if where is None:
-            return None
-        name = '"' + table.replace('"', '""') + '"'
-        rows = _psql(url, f"SELECT count(*) FROM {name}{where};")
-        if not rows:
-            return None
+        # 查询与解析整体包住：psql 的输出解码失败（UnicodeDecodeError）之类的异常
+        # 不许逃出车道 —— 查不了就是 `None`，不是把调用方炸掉。
         try:
+            where = _residual_where(residual or "count")
+            if where is None:
+                return None
+            name = '"' + table.replace('"', '""') + '"'
+            rows = _psql(url, f"SELECT count(*) FROM {name}{where};")
+            if not rows:
+                return None
             out[table] = int(rows[0].strip())
-        except ValueError:
+        except Exception:
             return None
     return out
 
@@ -1330,7 +1353,8 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
     `specs` 是要注入的故障点；给了 `plan` 就额外按计划核对故障策略节
     （`fault_section_errors` + `compile_spec`，重叠的报红去重），报红非空时直接返回
     `setup_error` —— 只走 `parse_fault_rows` 会把「表格中断、后面的行没解析」重新
-    变成不可见。`specs` 为空时用计划编译出来的规格。
+    变成不可见。`specs` 为空时用计划编译出来的规格。**这道闸门在基线之前**：一份有
+    报红的计划不该白跑一整遍测试。
 
     `tables`（表名 → 残留判定）给了就在基线之前与每个故障点跑完之后各查一次行数，
     **按表给**（`{表名: 行数}`，不求和 —— 求和会把「A 多 2 行、B 少 2 行」藏掉）；
@@ -1345,6 +1369,19 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
                                "pytest 配置也没有 Makefile 的 test 目标）")
     base_cmd, extra = got
     ws = m.workspace or root
+
+    if plan is not None:
+        section_errs = fault_section_errors(plan)
+        plan_specs, compile_errs = fault_inject.compile_spec(
+            [asdict(r) for r in parse_fault_rows(plan)])
+        keys = {k for k in (_fault_error_key(e) for e in section_errs) if k}
+        merged = section_errs + [e for e in compile_errs
+                                 if _fault_error_key(e) not in keys]
+        if merged:
+            # 基线都没跑：报红的计划不该烧掉一整遍测试。
+            return FaultLaneResult(False, "", [], "；".join(merged))
+        specs = specs or plan_specs
+
     env0 = _fault_lane_env(ws)
     rows_before = (_residual_rows(env0.get(db_env_var, ""), tables)
                    if tables else None)
@@ -1359,17 +1396,6 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
     elif not baseline_green and out.strip():
         baseline_detail += "；" + " ".join(out.split())[-200:]
 
-    if plan is not None:
-        section_errs = fault_section_errors(plan)
-        plan_specs, compile_errs = fault_inject.compile_spec(
-            [asdict(r) for r in parse_fault_rows(plan)])
-        keys = {k for k in (_fault_error_key(e) for e in section_errs) if k}
-        merged = section_errs + [e for e in compile_errs
-                                 if _fault_error_key(e) not in keys]
-        if merged:
-            return FaultLaneResult(baseline_green, baseline_detail, [],
-                                   "；".join(merged))
-        specs = specs or plan_specs
     if not specs:
         return FaultLaneResult(baseline_green, baseline_detail, [],
                                "没有可注入的故障点")
@@ -1394,7 +1420,11 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
                 fault_inject.ENV_LOG: str(log),
             })
             if node_repo:
-                env["NODE_OPTIONS"] = f'--require "{patch}"'
+                # **追加**而不是覆盖：宿主自己的 NODE_OPTIONS（例 --max-old-space-size）
+                # 被丢掉就是改变宿主行为。
+                require = f'--require "{patch}"'
+                old_opts = env.get("NODE_OPTIONS", "").strip()
+                env["NODE_OPTIONS"] = f"{old_opts} {require}" if old_opts else require
             else:
                 old = env.get("PYTHONPATH", "")
                 env["PYTHONPATH"] = (f"{tmp}{os.pathsep}{old}" if old
@@ -1411,7 +1441,9 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
                 error_message=(flog.errors.get(spec.id)
                                or flog.errors.get("", "")),
                 detail=_fault_detail(baseline_green, spec, flog, green, out),
-                rows_before=rows_before,
+                # 每个 run 一份拷贝 —— 共享同一个 dict 的话，改一个 run 的映射会改到全部。
+                rows_before=(dict(rows_before)
+                             if rows_before is not None else None),
                 rows_after=(_residual_rows(env0.get(db_env_var, ""), tables)
                             if tables else None),
             ))

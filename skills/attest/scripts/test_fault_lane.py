@@ -28,6 +28,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -61,6 +62,29 @@ test('fetch local server', async () => {
 
 #: 基线就红的版本：断言写错，无注入也过不了。
 NODE_TEST_RED = NODE_TEST.replace("res.status, 200", "res.status, 500")
+
+#: 宿主自己的 NODE_OPTIONS 必须还在 —— 车道覆盖它就是改变宿主行为。
+NODE_TEST_OPTS = """\
+const { test } = require('node:test');
+const assert = require('node:assert');
+
+test('host NODE_OPTIONS is preserved', () => {
+  const opts = process.env.NODE_OPTIONS || '';
+  assert.ok(opts.includes('--max-old-space-size=512'),
+            'host NODE_OPTIONS was overwritten: ' + opts);
+});
+"""
+
+#: 宿主的聚合命令：起一个**孙**子进程（写 pid 文件后一直挂着），自己也挂着。
+#: 只杀 `/bin/sh` 的话孙子进程会活下来 —— 车道超时必须杀整个进程组。
+ORPHAN_SPAWNER = """\
+const { spawn } = require('child_process');
+
+spawn(process.execPath, ['-e',
+  'require("fs").writeFileSync(process.env.TMPDIR + "/orphan.pid", String(process.pid));'
+  + ' setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+setInterval(() => {}, 1000);
+"""
 
 #: Python 侧 fixture：`http.client` 打本地 server（补丁拦 `putrequest`）。
 PY_TEST = """\
@@ -270,6 +294,9 @@ def test_plan_section_errors_block_injection() -> None:
     expect(res.setup_error.count("重复") == 1,
            f"重复 id 只报一条（实际 {res.setup_error.count('重复')} 条：{res.setup_error[:120]}）")
     expect(res.runs == [], "报红时一个故障点都不跑")
+    # 闸门在基线**之前**：有报红的计划不该白跑一整遍测试。
+    expect(res.baseline_detail == "" and res.baseline_green is False,
+           f"报红时基线没跑（baseline_detail={res.baseline_detail[:60]!r}）")
 
     trunc = write_plan(
         root, f"{PLAN_HEADER}\n| --- | --- | --- | --- | --- | --- | --- |\n"
@@ -281,7 +308,32 @@ def test_plan_section_errors_block_injection() -> None:
            f"表格中断（后面的行会被静默丢掉）必须报出来（实际：{res2.setup_error[:120]}）")
     expect(res2.runs == [], "报红时一个故障点都不跑")
 
-    print("\n#7b 计划合规时用计划编译出来的规格注入")
+    print("\n#7b target 规则：重叠的那条只报一次，同一行的**其它** compile 报红不许被压掉")
+    tgt = write_plan(
+        root, f"{PLAN_HEADER}\n| --- | --- | --- | --- | --- | --- | --- |\n"
+              "| F1 | http timeout extra | *.internal | 超时有兜底 | 是 |  |  |\n")
+    res_t = R.run_fault_lane(module_of(root), root, [], timeout=60,
+                             plan=parse_plan(tgt))
+    expect(res_t.setup_error.count("target 含通配符") == 1,
+           f"target 不合法只报一条（实际 {res_t.setup_error.count('target 含通配符')} 条："
+           f"{res_t.setup_error[:160]}）")
+    expect("inject 列只能有 kind 与 mode 两段" in res_t.setup_error,
+           f"同一行的其它 compile 报红没被去重压掉（实际：{res_t.setup_error[:160]}）")
+
+    print("\n#7c expect 规则：重叠的那条只报一次，另一行的 compile 报红不许被压掉")
+    exp = write_plan(
+        root, f"{PLAN_HEADER}\n| --- | --- | --- | --- | --- | --- | --- |\n"
+              "| F1 | http timeout | 127.0.0.1 |  | 是 |  |  |\n"
+              "| F2 | http timeout extra | 127.0.0.1 | 超时有兜底 | 是 |  |  |\n")
+    res_e = R.run_fault_lane(module_of(root), root, [], timeout=60,
+                             plan=parse_plan(exp))
+    expect(res_e.setup_error.count("写不出期望") == 1,
+           f"expect 为空只报一条（实际 {res_e.setup_error.count('写不出期望')} 条："
+           f"{res_e.setup_error[:160]}）")
+    expect("inject 列只能有 kind 与 mode 两段" in res_e.setup_error,
+           f"另一行的 compile 报红没被去重压掉（实际：{res_e.setup_error[:160]}）")
+
+    print("\n#7d 计划合规时用计划编译出来的规格注入")
     ok = write_plan(root, f"{PLAN_HEADER}\n| --- | --- | --- | --- | --- | --- | --- |\n"
                           "| F1 | http timeout | 127.0.0.1 | 超时有兜底 | 是 |  |  |\n")
     res3 = R.run_fault_lane(module_of(root), root, [], timeout=60,
@@ -351,22 +403,19 @@ def test_python_lane_never_reports_false_green() -> None:
     else:
         expect("未观测到注入事件" in run.detail,
                f"没注入时 detail 必须写明「未观测到注入事件」（实际：{run.detail[:120]}）")
-        expect(run.green is False or "未观测到注入事件" in run.detail,
-               "不许把「没观测到注入」当成「没故障所以绿」")
-
 
 
 def test_rows_are_per_table_not_summed() -> None:
-    """R27：注入前后行数按表给，不求和。
+    """R27：注入前后行数按表给，不求和；每个 run 拿自己的拷贝。
 
     求和是有损的 —— 表 a 多 2 行、表 b 少 2 行时和不变，`count` 残留判定会误判为通过。
+    `shutil.which` 与 `_psql` 一起 stub 掉：没有 psql 的机器上这条用例照样跑（否则它
+    既不执行也够不着按表那条路径）。
     """
     print("\n#11 注入前后行数按表给（不是求和 —— a 多 2 行、b 少 2 行时和不变）")
-    if not shutil.which("psql"):
-        print("  跳过（本机没装 psql）")
-        return
     root = make_repo()
-    seq = {"a": ["3", "5"], "b": ["7", "5"]}      # 基线前 / 注入后
+    # 基线前 / 第一个故障点后 / 第二个故障点后
+    seq = {"a": ["3", "5", "5"], "b": ["7", "5", "5"]}
     calls: list[str] = []
 
     def fake_psql(url: str, sql: str) -> list[str]:
@@ -376,30 +425,101 @@ def test_rows_are_per_table_not_summed() -> None:
                 return [vals.pop(0) if vals else "0"]
         return []
 
-    old_psql, old_url = R._psql, os.environ.get("DATABASE_URL")
-    R._psql = fake_psql
+    def fake_which(name: str) -> str:
+        return "/usr/bin/psql" if name == "psql" else ""
+
+    old_psql, old_which = R._psql, R.shutil.which
+    old_url = os.environ.get("DATABASE_URL")
+    R._psql, R.shutil.which = fake_psql, fake_which
     os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
     try:
-        res = R.run_fault_lane(module_of(root), root, [spec()], timeout=60,
+        res = R.run_fault_lane(module_of(root), root, [spec(), spec(fid="F2")],
+                               timeout=60,
                                tables={"a": "count", "b": "count"})
     finally:
-        R._psql = old_psql
+        R._psql, R.shutil.which = old_psql, old_which
         if old_url is None:
             os.environ.pop("DATABASE_URL", None)
         else:
             os.environ["DATABASE_URL"] = old_url
+    if len(res.runs) != 2:
+        expect(False, f"应当有两个 run（实际 {len(res.runs)}）")
+        return
+    first, second = res.runs
+    expect(first.rows_before == {"a": 3, "b": 7},
+           f"注入前按表给（实际 {first.rows_before}）")
+    expect(first.rows_after == {"a": 5, "b": 5},
+           f"注入后按表给（实际 {first.rows_after}）")
+    expect(first.rows_before != first.rows_after,
+           "按表给才看得见变化（求和两边都是 10 —— 这正是求和会藏掉的情况）")
+    expect(second.rows_before == {"a": 3, "b": 7},
+           f"第二个 run 的注入前也是同一份内容（实际 {second.rows_before}）")
+    expect(first.rows_before is not second.rows_before,
+           "每个 run 拿自己的 dict 拷贝（共享同一个对象的话改一个会改到全部）")
+    first.rows_before["a"] = 999
+    expect(second.rows_before == {"a": 3, "b": 7},
+           f"改一个 run 的映射不影响另一个（实际 {second.rows_before}）")
+    expect('FROM "a"' in " ".join(calls) and 'FROM "b"' in " ".join(calls),
+           f"SQL 按表名查、表名带引号转义（实际 {calls}）")
+
+
+def test_timeout_kills_whole_process_group() -> None:
+    """超时要杀整个进程组：只杀 `/bin/sh` 会把 node/vitest/pytest 留成孤儿。"""
+    print("\n#12 超时杀整个进程组（不留注入过的测试套件在后台跑）")
+    marker_dir = mkdtemp("attest-fault-orphan-")
+    pid_file = marker_dir / "orphan.pid"
+    root = make_repo(script="node orphan.js")
+    (root / "orphan.js").write_text(ORPHAN_SPAWNER, encoding="utf-8")
+    old_tmp = os.environ.get("TMPDIR")
+    os.environ["TMPDIR"] = str(marker_dir)
+    try:
+        res = R.run_fault_lane(module_of(root), root, [spec()], timeout=3)
+    finally:
+        if old_tmp is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = old_tmp
+    expect(res.baseline_green is False and "124" in res.baseline_detail,
+           f"基线超时（{res.baseline_detail[:80]}）")
+    expect(pid_file.is_file(), "孤儿子进程确实起来了（pid 文件在）")
+    if not pid_file.is_file():
+        return
+    pid = int(pid_file.read_text(encoding="utf-8").strip())
+    alive = True
+    for _ in range(60):                      # 最多等 3 秒：被 SIGKILL 的进程要时间收尸
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        except PermissionError:
+            break
+        time.sleep(0.05)
+    expect(not alive, f"超时时整个进程组都被杀了（pid {pid} 仍然活着）")
+
+
+def test_node_options_is_appended_not_overwritten() -> None:
+    """宿主自己的 NODE_OPTIONS 不能被丢掉 —— 覆盖就是改变宿主行为。"""
+    print("\n#13 NODE_OPTIONS 是追加不是覆盖（宿主自己的值要留着）")
+    root = make_repo(test_body=NODE_TEST_OPTS)
+    old_opts = os.environ.get("NODE_OPTIONS")
+    os.environ["NODE_OPTIONS"] = "--max-old-space-size=512"
+    try:
+        # target 测试没用到 ⇒ 注入不生效；测试只断言宿主自己的 NODE_OPTIONS 还在，
+        # 所以这一遍必须绿 —— 覆盖了 NODE_OPTIONS 就会红。
+        res = R.run_fault_lane(module_of(root), root,
+                               [spec(target="billing.internal")], timeout=60)
+    finally:
+        if old_opts is None:
+            os.environ.pop("NODE_OPTIONS", None)
+        else:
+            os.environ["NODE_OPTIONS"] = old_opts
+    expect(res.baseline_green is True, f"基线绿（{res.baseline_detail[:80]}）")
     if not res.runs:
         expect(False, "应当有一个 run")
         return
-    run = res.runs[0]
-    expect(run.rows_before == {"a": 3, "b": 7},
-           f"注入前按表给（实际 {run.rows_before}）")
-    expect(run.rows_after == {"a": 5, "b": 5},
-           f"注入后按表给（实际 {run.rows_after}）")
-    expect(sum(run.rows_before.values()) == sum(run.rows_after.values()),
-           "（两边求和相等 —— 这正是求和会藏掉的情况，按表给才看得见）")
-    expect('FROM "a"' in " ".join(calls) and 'FROM "b"' in " ".join(calls),
-           f"SQL 按表名查、表名带引号转义（实际 {calls}）")
+    expect(res.runs[0].green is True,
+           f"宿主自己的 NODE_OPTIONS 还在（detail：{res.runs[0].detail[:120]}）")
 
 
 def main() -> int:
@@ -420,7 +540,9 @@ def main() -> int:
                test_patch_never_written_into_target_repo,
                test_residual_sql,
                test_python_lane_never_reports_false_green,
-               test_rows_are_per_table_not_summed):
+               test_rows_are_per_table_not_summed,
+               test_timeout_kills_whole_process_group,
+               test_node_options_is_appended_not_overwritten):
         fn()
     print()
     for d in TMPDIRS:

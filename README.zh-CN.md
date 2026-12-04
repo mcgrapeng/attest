@@ -205,7 +205,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.35
+      - uses: mcgrapeng/attest@v0.1.34
         with:
           module: src/auth
 ```
@@ -364,7 +364,7 @@ attest 跑的是仓库自己的 test 命令。
 
 ## 状态
 
-**在维护中，已发 `v0.1.35`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
+**在维护中，已发 `v0.1.34`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
 仓库里的每个数字都来自一条你能重跑的命令：**47 / 47** 回归套件、**11 / 11** 黄金 fixture、

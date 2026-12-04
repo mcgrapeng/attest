@@ -235,6 +235,39 @@ s.on('error', (e) => { console.log('ERR:' + (e.code || e.message)); process.exit
 s.on('connect', () => { console.log('CONNECTED'); });
 """
 
+SCRIPT_LATE_ABORT_WITH_LISTENER = """
+const http = require('http');
+const req = http.request(process.argv[2], { signal: AbortSignal.timeout(300) }, (res) => {
+  console.log('STATUS:' + res.statusCode);
+  res.resume();
+  res.on('end', () => console.log('END'));
+});
+req.on('error', (e) => { console.log('LATE-ERROR:' + (e.name || e.code)); process.exitCode = 10; });
+req.end();
+setTimeout(() => { console.log('SURVIVED'); }, 700);
+"""
+
+SCRIPT_LATE_ABORT_NO_LISTENER = """
+const http = require('http');
+const req = http.request(process.argv[2], { signal: AbortSignal.timeout(300) }, (res) => {
+  console.log('STATUS:' + res.statusCode);
+  res.resume();
+});
+req.end();
+setTimeout(() => { console.log('SURVIVED'); }, 700);
+"""
+
+SCRIPT_LATE_ABORT_AFTER_DESTROY = """
+const http = require('http');
+const req = http.request(process.argv[2], { signal: AbortSignal.timeout(300) }, (res) => {
+  console.log('STATUS:' + res.statusCode);
+  res.resume();
+});
+req.on('error', (e) => { console.log('LATE-ERROR:' + (e.name || e.code)); process.exitCode = 10; });
+req.destroy();
+setTimeout(() => { console.log('SURVIVED'); }, 700);
+"""
+
 SCRIPT_PG = """
 const { Client, Pool } = require('pg');
 const port = Number(process.argv[2]);
@@ -418,19 +451,67 @@ def test_node_patch_set_timeout_cleared_after_response(url: str) -> None:
     expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
 
 
-def test_node_patch_without_global_fetch_records_unsupported(url: str) -> None:
-    print("\n没有全局 fetch（Node < 18）：fetch 那条路拦不到 ⇒ 必须记 unsupported")
+def test_node_patch_without_global_fetch_still_injects_via_request(url: str) -> None:
+    print("\n没有全局 fetch（Node < 18）：http.request 那条路能注入 ⇒ 不记 unsupported")
     log = STATE / "no-fetch.jsonl"
     pre = write_script("pre-nofetch.js", SCRIPT_NO_FETCH)
     script = write_script("http-request-nofetch.js", SCRIPT_HTTP_REQUEST)
     proc, _ = run_node(script, spec=spec_of("F13", "http", "status_500", "127.0.0.1"),
                        log=log, args=(url,), pre_require=pre)
     parsed = parse_log(log)
-    reason = parsed.unsupported.get("F13", "")
     expect("STATUS:500" in proc.stdout, f"http.request 那条路照旧拦（{proc.stdout.strip()!r}）")
-    expect(bool(reason) and "fetch" in reason,
-           f"unsupported[F13] 点名 fetch 拦不到（实际 {parsed.unsupported}）")
     expect(parsed.injected == {"F13"}, f"injected == {{F13}}（实际 {parsed.injected}）")
+    # 有可用注入路径就不许记 unsupported —— 同一个 id 同时进 injected 与 unsupported，
+    # 会让将来把 unsupported 当「故障没生效」的判据误判一次真注入。
+    expect("F13" not in parsed.unsupported,
+           f"unsupported 里没有 F13（实际 {parsed.unsupported}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_no_late_abort_error_after_response(url: str) -> None:
+    print("\nstatus_500 + 宿主 signal：响应交付之后 signal 才 abort ⇒ 不许补发 error")
+    log = STATE / "late-abort-listener.jsonl"
+    script = write_script("late-abort-listener.js", SCRIPT_LATE_ABORT_WITH_LISTENER)
+    proc, _ = run_node(script, spec=spec_of("F17", "http", "status_500", "127.0.0.1"),
+                       log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout and "END" in proc.stdout,
+           f"响应正常交付（{proc.stdout.strip()!r}）")
+    expect("SURVIVED" in proc.stdout, "进程活过了 signal 的 300ms")
+    expect("LATE-ERROR" not in proc.stdout, "已完成的请求上没有假 error")
+    expect(proc.returncode == 0, f"退出码正常（实际 {proc.returncode}）")
+    expect(parsed.injected == {"F17"}, f"injected == {{F17}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_no_uncaught_error_without_listener(url: str) -> None:
+    print("\nstatus_500 + 宿主 signal + 宿主没有 error 监听：结论后 abort 不许把宿主搞崩")
+    log = STATE / "late-abort-nolistener.jsonl"
+    script = write_script("late-abort-nolistener.js", SCRIPT_LATE_ABORT_NO_LISTENER)
+    proc, _ = run_node(script, spec=spec_of("F18", "http", "status_500", "127.0.0.1"),
+                       log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout, f"响应正常交付（{proc.stdout.strip()!r}）")
+    expect("SURVIVED" in proc.stdout, "进程活过了 signal 的 300ms")
+    expect(proc.returncode == 0, f"没有未捕获异常（退出码 {proc.returncode}）")
+    expect("uncaught" not in proc.stderr.lower() and "AbortError" not in proc.stderr,
+           f"stderr 里没有未捕获异常（实际 {proc.stderr.strip()[:160]!r}）")
+    expect(parsed.injected == {"F18"}, f"injected == {{F18}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_no_late_abort_error_after_destroy(url: str) -> None:
+    print("\n宿主先 req.destroy()，之后 signal 才 abort：同样不许补发 error")
+    log = STATE / "late-abort-destroy.jsonl"
+    script = write_script("late-abort-destroy.js", SCRIPT_LATE_ABORT_AFTER_DESTROY)
+    proc, _ = run_node(script, spec=spec_of("F19", "http", "status_500", "127.0.0.1"),
+                       log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:" not in proc.stdout, "destroy 之后没有响应")
+    expect("SURVIVED" in proc.stdout, "进程活过了 signal 的 300ms")
+    expect("LATE-ERROR" not in proc.stdout, "已销毁的请求上没有假 error")
+    expect(proc.returncode == 0, f"退出码正常（实际 {proc.returncode}）")
+    expect(parsed.injected == {"F19"}, f"injected == {{F19}}（实际 {parsed.injected}）")
     expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
 
 
@@ -635,7 +716,10 @@ def main() -> int:
         test_node_patch_records_unsupported()
         test_node_patch_query_failed_injects_with_fake_pg()
         test_node_patch_unknown_kind_mode_records_unsupported()
-        test_node_patch_without_global_fetch_records_unsupported(url)
+        test_node_patch_without_global_fetch_still_injects_via_request(url)
+        test_node_patch_no_late_abort_error_after_response(url)
+        test_node_patch_no_uncaught_error_without_listener(url)
+        test_node_patch_no_late_abort_error_after_destroy(url)
         test_node_patch_file_write_failed()
         test_node_patch_after_semantics()
         test_node_patch_fail_safe_on_bad_spec(url)

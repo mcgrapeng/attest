@@ -284,15 +284,23 @@ function abortError(sig) {
  *
  * 宿主的 `options.signal` 一律尊重（已 abort 或触发 'abort' 事件）：忽略它等于
  * 让 timeout 故障把宿主永久挂住，车道就测不到宿主的超时处理了。
+ *
+ * **结论只给一次**：响应 / error / 宿主 destroy() / abort() / timeout 触发都算
+ * 「已结论」，此后 `fail` 是 no-op 且 abort 监听被摘掉。真实 Node 在请求完成或
+ * 销毁时会移除 abort 监听 —— 不摘的话，`status_500` 交付响应之后 N 毫秒 signal
+ * 才 abort 就会在一个**已经完成的请求**上补发一个 AbortError：宿主没有 error
+ * 监听时 EventEmitter 直接抛 ⇒ 未捕获异常 ⇒ 宿主崩；有监听时也会看到一次假错误。
+ * 那会把「宿主正确处理了 500」误报成「宿主出错」。
  */
 function fakeRequest(mode, args, onResponse) {
   const req = new EventEmitter();
+  const sig = signalOf(args);
   // 真的挂着 socket 会占住事件循环；假的请求对象没有 socket，不占的话宿主会在
-  // 拿到响应之前就悄悄退出（看起来像「没注入」）。destroy / abort / timeout /
-  // 给出响应 / 出错时放手 —— 那几种都是宿主自己拿到结论了。
+  // 拿到响应之前就悄悄退出（看起来像「没注入」）。
   const keep = mode === 'timeout' ? setInterval(() => {}, 1 << 30) : null;
   let timer = null;
-  let errored = false;
+  let settled = false;
+  let onAbort = null;
   const release = () => {
     if (keep) clearInterval(keep);
     if (timer) {
@@ -300,10 +308,19 @@ function fakeRequest(mode, args, onResponse) {
       timer = null;
     }
   };
-  const fail = (err) => {
-    if (errored) return;
-    errored = true;
+  /** 标记「已结论」并摘掉 abort 监听；已经结论过则返回 false。 */
+  const settle = () => {
+    if (settled) return false;
+    settled = true;
     release();
+    if (sig && onAbort) {
+      sig.removeEventListener('abort', onAbort);
+      onAbort = null;
+    }
+    return true;
+  };
+  const fail = (err) => {
+    if (!settle()) return;
     req.emit('error', err);
   };
   const noop = () => req;
@@ -315,8 +332,8 @@ function fakeRequest(mode, args, onResponse) {
   req.getHeader = () => undefined;
   req.hasHeader = () => false;
   req.write = () => true;
-  req.destroy = () => { release(); return req; };
-  req.abort = () => { release(); return req; };
+  req.destroy = () => { settle(); return req; };
+  req.abort = () => { settle(); return req; };
   req.setTimeout = (ms, fn) => {
     if (typeof fn === 'function') req.once('timeout', fn);
     if (timer) clearTimeout(timer);
@@ -324,7 +341,7 @@ function fakeRequest(mode, args, onResponse) {
     // 否则请求早就完了还会在 ms 之后冒一个 timeout 事件、并且把进程吊住。
     timer = setTimeout(() => {
       timer = null;
-      release();
+      if (!settle()) return;
       req.emit('timeout');
     }, ms);
     return req;
@@ -338,8 +355,7 @@ function fakeRequest(mode, args, onResponse) {
     if (cb) process.nextTick(cb);
     if (mode === 'status_500') {
       process.nextTick(() => {
-        if (errored) return;
-        release();
+        if (!settle()) return;
         req.emit('response', fakeResponse(500));
       });
     }
@@ -349,10 +365,10 @@ function fakeRequest(mode, args, onResponse) {
   if (mode === 'reset') {
     process.nextTick(() => fail(faultError('ECONNRESET', 'attest 注入：http reset')));
   }
-  const sig = signalOf(args);
   if (sig) {
-    if (sig.aborted) process.nextTick(() => fail(abortError(sig)));
-    else sig.addEventListener('abort', () => fail(abortError(sig)), { once: true });
+    onAbort = () => fail(abortError(sig));
+    if (sig.aborted) process.nextTick(onAbort);
+    else sig.addEventListener('abort', onAbort, { once: true });
   }
   return req;
 }
@@ -396,15 +412,10 @@ function installHttp() {
   for (const mode of HTTP_MODES) INSTALLED.add('http:' + mode);
 
   if (!ORIG.fetch) {
-    for (const f of httpFaults) {
-      LOGGED_UNSUPPORTED.add(f.spec.id);
-      logEvent({
-        event: 'unsupported',
-        fault_id: f.spec.id,
-        reason: '当前 Node 没有全局 fetch，http 故障经 fetch 拦不到'
-                + '（http.request / https.request 照旧拦）',
-      });
-    }
+    // http.request / https.request 已经装上 ⇒ 这个故障**有**可用注入路径，不记
+    // unsupported：同一个 id 同时进 injected 与 unsupported，会让将来任何把
+    // unsupported 当「故障没生效」的判据误判一次真注入。fetch 那条路拦不到时，
+    // 故障以「有规格但没注入」的阻塞项浮现，不会假绿。
     return;
   }
   globalThis.fetch = wrap(ORIG.fetch, function (args) {

@@ -1007,6 +1007,15 @@ _FAULT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # 残留判定的两种合法写法（规格 §5.5）：count / column:<列>=<值1,值2>
 _RESIDUAL_COLUMN_RE = re.compile(r"^column:([^=\s]+)=(\S.*)$")
 
+# 缺一列就编译不出故障点（`fault_inject.compile_spec` 四个键都要）⇒ 表头认不出
+_FAULT_REQUIRED = ("id", "inject", "target", "expect")
+# 报红里写给人看的列名
+_FAULT_COL_LABEL = {"id": "故障点 id", "inject": "注入方式",
+                    "target": "target", "expect": "期望行为"}
+# 报红里给的表头样板（规格 §7）
+_FAULT_HEADER_HINT = ("| 故障点 id | 注入方式 | target | 期望行为 "
+                      "| 需要断言 | 检查状态表 | 残留判定 |")
+
 
 @dataclass
 class FaultRow:
@@ -1057,11 +1066,16 @@ def _fault_section_lines(plan: Plan) -> list[str] | None:
 
 
 def _fault_table(plan: Plan) -> tuple[list[str], list[list[str]]]:
-    """这一节里那张表：(表头格, 数据行)。占位行与分隔行不算数据。"""
+    """这一节里那张表：(表头格, 数据行)。占位行与分隔行不算数据。
+
+    第一行后面紧跟分隔行 ⇒ 第一行是表头；否则**没有表头**，所有行都是数据行
+    （手写表漏了表头）—— 这两种得分开，否则「漏了表头」会被误报成「没数据行」。
+    """
     body = _fault_section_lines(plan)
     if body is None:
         return [], []
     rows: list[list[str]] = []
+    has_header = False
     for ln in body:
         m = _ROW_RE.match(ln)
         if not m:
@@ -1070,13 +1084,17 @@ def _fault_table(plan: Plan) -> tuple[list[str], list[list[str]]]:
             continue
         cells = [c.strip() for c in m.group(1).split("|")]
         if not cells or all(set(c) <= set("-: =") for c in cells):
+            if len(rows) == 1:
+                has_header = True       # 第一行后面紧跟分隔行 ⇒ 第一行是表头
             continue                   # 分隔行 / 全空行
         if any("<待填" in c or "待填" in c for c in cells):
             continue                   # 模板占位行不是数据
         rows.append(cells)
     if not rows:
         return [], []
-    return rows[0], rows[1:]
+    if has_header:
+        return rows[0], rows[1:]
+    return [], rows
 
 
 def _fault_columns(header: list[str]) -> dict[str, int]:
@@ -1110,10 +1128,14 @@ def _fault_residual_ok(raw: str) -> bool:
 
 
 def parse_fault_rows(plan: Plan) -> list[FaultRow]:
-    """计划里的故障策略行。计划里没有这一节（或表头认不出列）⇒ 空列表。"""
+    """计划里的故障策略行。
+
+    没有这一节、或表头认不出必需列 ⇒ 空列表（认不出列就产不出行，产出
+    半截行只会让下游把「列写错了」误报成一堆「列为空」）。
+    """
     header, rows = _fault_table(plan)
     cols = _fault_columns(header)
-    if not cols:
+    if not all(c in cols for c in _FAULT_REQUIRED):
         return []
     return [FaultRow(
         id=_fault_cell(row, cols.get("id")),
@@ -1134,9 +1156,16 @@ def fault_section_errors(plan: Plan) -> list[str]:
     """
     if _fault_section_lines(plan) is None:
         return []
+    header, data_rows = _fault_table(plan)
+    if not data_rows:
+        return ["故障策略：写了节但没数据行 —— 按 "
+                f"`{_FAULT_HEADER_HINT}` 补数据行"]
+    missing = [c for c in _FAULT_REQUIRED if c not in _fault_columns(header)]
+    if missing:
+        return ["故障策略：表头认不出必需列"
+                f"（缺 {'、'.join(_FAULT_COL_LABEL[c] for c in missing)}）"
+                f" —— 列按列名认，改列名或补上表头：`{_FAULT_HEADER_HINT}`"]
     rows = parse_fault_rows(plan)
-    if not rows:
-        return ["故障策略：写了节但没数据行"]
     errors: list[str] = []
     seen: set[str] = set()
     for r in rows:

@@ -134,6 +134,36 @@ def test_section_without_data_rows_is_error() -> None:
            f"报红点名「写了节但没数据行」（实际 {errs}）")
 
 
+def test_header_only_section_reports_no_data_rows_only() -> None:
+    print("\n只有标题与表头、确实没数据行：只报「没数据行」，不报表头那条")
+    plan = _plan("## 故障策略\n\n" + HEADER)
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "没数据行"), f"报的是没数据行那条（实际 {errs}）")
+    expect(not _any(errs, "表头"), f"不出现表头那条（实际 {errs}）")
+
+
+def test_unrecognizable_header_is_its_own_error() -> None:
+    print("\n有数据行但表头写错：独立报「表头认不出」并列出期望列名")
+    plan = _plan("## 故障策略\n\n"
+                 "| 编号 | 方式 | 目标 | 行为 |\n"
+                 "| --- | --- | --- | --- |\n"
+                 "| F1 | http timeout | a.example.com | 降级 |\n")
+    errs = fault_section_errors(plan)
+    expect(_any(errs, "表头"), f"报红点名表头（实际 {errs}）")
+    hits = [n for n in ("故障点 id", "注入方式", "target", "期望行为")
+            if any(n in e for e in errs)]
+    expect(len(hits) >= 2, f"文案列出期望列名（命中 {hits}）")
+    expect(not _any(errs, "没数据行"), "不误报成「没数据行」")
+    expect(parse_fault_rows(plan) == [], "认不出列 ⇒ 不产出半截行")
+
+    print("\n手写表漏了表头（有数据行）：同样报「表头认不出」")
+    plan2 = _plan("## 故障策略\n\n"
+                  "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n")
+    errs2 = fault_section_errors(plan2)
+    expect(_any(errs2, "表头"), f"漏表头也报「表头认不出」（实际 {errs2}）")
+    expect(not _any(errs2, "没数据行"), "有数据行 ⇒ 不报「没数据行」")
+
+
 def test_placeholder_rows_are_not_data() -> None:
     print("\n模板占位行不算数据行")
     plan = _plan(_section([
@@ -298,6 +328,8 @@ def main() -> int:
     test_need_assert_accepts_yes_and_true()
     test_missing_section_returns_empty()
     test_section_without_data_rows_is_error()
+    test_header_only_section_reports_no_data_rows_only()
+    test_unrecognizable_header_is_its_own_error()
     test_placeholder_rows_are_not_data()
     test_section_inside_code_fence_is_ignored()
     test_duplicate_id_is_error()

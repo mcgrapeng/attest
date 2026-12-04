@@ -59,10 +59,10 @@ def _section(rows: list[str]) -> str:
     return "## 故障策略\n\n" + HEADER + "".join(r + "\n" for r in rows)
 
 
-def _plan(body: str):
+def _plan(body: str, title: str = "测试计划"):
     tmp = tempfile.mkdtemp()
     p = Path(tmp) / "plan.md"
-    p.write_text("# 测试计划\n\n" + body, encoding="utf-8")
+    p.write_text(f"# {title}\n\n" + body, encoding="utf-8")
     return parse_plan(p)
 
 
@@ -125,6 +125,30 @@ def test_missing_section_returns_empty() -> None:
            f"fault_section_errors 返回 []（实际 {fault_section_errors(plan)}）")
 
 
+def test_document_title_with_keyword_is_not_a_section() -> None:
+    print("\n一级文档标题带关键词（req_plan new 的模板）：不是故障策略节")
+    title = "测试计划：robustness-fault-injection"
+    plan = _plan("## 不变式\n\n"
+                 "| 编号 | 不变式 | 钉在哪 |\n| --- | --- | --- |\n"
+                 "| I1 | 空值当默认值 | src/a.test.ts:1 |\n", title=title)
+    expect(fault_section_errors(plan) == [],
+           f"没有故障策略节 ⇒ 零报红（实际 {fault_section_errors(plan)}）")
+    expect(parse_fault_rows(plan) == [], "不产出故障行")
+
+    print("\n同一标题外加写好的 `## 故障策略` 节：真节不被文档标题遮蔽")
+    plan2 = _plan("## 不变式\n\n"
+                  "| 编号 | 不变式 | 钉在哪 |\n| --- | --- | --- |\n"
+                  "| I1 | 空值当默认值 | src/a.test.ts:1 |\n\n"
+                  + _section([
+                      "| F1 | http timeout | billing.internal | 降级为默认额度 | 是 | | |",
+                  ]), title=title)
+    rows = parse_fault_rows(plan2)
+    expect(len(rows) == 1, f"解析出 1 行（实际 {len(rows)}）")
+    expect([r.id for r in rows] == ["F1"], f"id 是 F1（实际 {[r.id for r in rows]}）")
+    expect(fault_section_errors(plan2) == [],
+           f"零报红（实际 {fault_section_errors(plan2)}）")
+
+
 def test_section_without_data_rows_is_error() -> None:
     print("\n写了节但没数据行：报红")
     plan = _plan("## 故障策略\n\n" + HEADER)
@@ -162,6 +186,58 @@ def test_unrecognizable_header_is_its_own_error() -> None:
     errs2 = fault_section_errors(plan2)
     expect(_any(errs2, "表头"), f"漏表头也报「表头认不出」（实际 {errs2}）")
     expect(not _any(errs2, "没数据行"), "有数据行 ⇒ 不报「没数据行」")
+
+
+def test_separator_after_data_row_does_not_silently_drop() -> None:
+    print("\n数据行在前、分隔行在后（畸形 markdown）：不静默丢行")
+    plan = _plan("## 故障策略\n\n"
+                 "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n"
+                 "| --- | --- | --- | --- | --- | --- | --- |\n"
+                 "| F2 | db query_failed | 5432 | 回滚 | 否 | | |\n")
+    rows = parse_fault_rows(plan)
+    errs = fault_section_errors(plan)
+    expect(len(rows) == 2 or bool(errs),
+           f"两行都解析出来，或给一条明确的报红（rows={len(rows)} errs={errs}）")
+    expect(not (len(rows) < 2 and not errs),
+           f"不是静默丢行（rows={len(rows)} errs={errs}）")
+
+    print("\n数据行后空一行再跟分隔行：有数据行 ⇒ 不误报「没数据行」")
+    plan2 = _plan("## 故障策略\n\n"
+                  "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n"
+                  "\n"
+                  "| --- | --- | --- | --- | --- | --- | --- |\n")
+    errs2 = fault_section_errors(plan2)
+    expect(_any(errs2, "表头"), f"报的是表头那条（实际 {errs2}）")
+    expect(not _any(errs2, "没数据行"),
+           f"有数据行 ⇒ 不报「没数据行」（实际 {errs2}）")
+
+
+def test_blank_line_separates_two_tables() -> None:
+    print("\n两张用空行隔开的表：第二张不并进第一张")
+    plan = _plan("## 故障策略\n\n" + HEADER
+                 + "| F1 | http timeout | a.example.com | 降级 | 是 | | |\n"
+                 + "\n"
+                 + "| 编号 | 说明 |\n| --- | --- |\n| 备注 | 与故障无关 |\n")
+    rows = parse_fault_rows(plan)
+    expect([r.id for r in rows] == ["F1"],
+           f"只解析第一张表的 F1（实际 {[r.id for r in rows]}）")
+    expect(fault_section_errors(plan) == [],
+           f"第二张表不产生红（实际 {fault_section_errors(plan)}）")
+
+
+def test_residual_keywords_are_case_insensitive() -> None:
+    print("\n残留判定关键字大小写不敏感：Count / COLUMN:… 都收")
+    plan = _plan(_section([
+        "| F1 | db query_failed | 5432 | 回滚 | 是 | refresh_token | Count |",
+        "| F2 | db query_failed | 5432 | 回滚 | 是 | refresh_token "
+        "| COLUMN:status=a,b |",
+    ]))
+    errs = fault_section_errors(plan)
+    expect(not _any(errs, "格式不认识"), f"不报格式不认识（实际 {errs}）")
+    expect(errs == [], f"零报红（实际 {errs}）")
+    expect([r.residual for r in parse_fault_rows(plan)]
+           == ["Count", "COLUMN:status=a,b"],
+           f"residual 原样保留（实际 {[r.residual for r in parse_fault_rows(plan)]}）")
 
 
 def test_placeholder_rows_are_not_data() -> None:
@@ -327,9 +403,13 @@ def main() -> int:
     test_parses_fault_section()
     test_need_assert_accepts_yes_and_true()
     test_missing_section_returns_empty()
+    test_document_title_with_keyword_is_not_a_section()
     test_section_without_data_rows_is_error()
     test_header_only_section_reports_no_data_rows_only()
     test_unrecognizable_header_is_its_own_error()
+    test_separator_after_data_row_does_not_silently_drop()
+    test_blank_line_separates_two_tables()
+    test_residual_keywords_are_case_insensitive()
     test_placeholder_rows_are_not_data()
     test_section_inside_code_fence_is_ignored()
     test_duplicate_id_is_error()

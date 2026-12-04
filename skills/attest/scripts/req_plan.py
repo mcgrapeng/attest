@@ -1005,7 +1005,8 @@ _FAULT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 # 残留判定的两种合法写法（规格 §5.5）：count / column:<列>=<值1,值2>
-_RESIDUAL_COLUMN_RE = re.compile(r"^column:([^=\s]+)=(\S.*)$")
+# 关键字大小写不敏感（`Count` / `COLUMN:…` 都收）—— 拒绝大写是一条站不住的假红
+_RESIDUAL_COLUMN_RE = re.compile(r"^column:([^=\s]+)=(\S.*)$", re.IGNORECASE)
 
 # 缺一列就编译不出故障点（`fault_inject.compile_spec` 四个键都要）⇒ 表头认不出
 _FAULT_REQUIRED = ("id", "inject", "target", "expect")
@@ -1035,7 +1036,12 @@ class FaultRow:
 
 
 def _fault_section_lines(plan: Plan) -> list[str] | None:
-    """故障策略节的正文行；没有这一节返回 None。代码围栏里的示例不算。"""
+    """故障策略节的正文行；没有这一节返回 None。代码围栏里的示例不算。
+
+    只认**节标题**（`##` 开头）—— 一级标题是文档标题（`req_plan new` 写的
+    `# 测试计划：{feature}`），功能名里带「故障 / robust」就会把整份文档
+    当成这一节读进来。
+    """
     lines = plan.text.splitlines()
     in_fence = False
     start = None
@@ -1045,7 +1051,7 @@ def _fault_section_lines(plan: Plan) -> list[str] | None:
             continue
         if in_fence:
             continue
-        if ln.startswith("#") and _FAULT_HEADING_RE.search(ln):
+        if ln.startswith("##") and _FAULT_HEADING_RE.search(ln):
             start = i
             break
     if start is None:
@@ -1065,30 +1071,38 @@ def _fault_section_lines(plan: Plan) -> list[str] | None:
     return body
 
 
+def _fault_sep_row(ln: str) -> bool:
+    """这一行是不是分隔行（`| --- | --- |`）或全空行。"""
+    m = _ROW_RE.match(ln)
+    return bool(m) and all(set(c.strip()) <= set("-: =")
+                           for c in m.group(1).split("|"))
+
+
 def _fault_table(plan: Plan) -> tuple[list[str], list[list[str]]]:
     """这一节里那张表：(表头格, 数据行)。占位行与分隔行不算数据。
 
-    第一行后面紧跟分隔行 ⇒ 第一行是表头；否则**没有表头**，所有行都是数据行
-    （手写表漏了表头）—— 这两种得分开，否则「漏了表头」会被误报成「没数据行」。
+    **第一行紧接着的那一行**是分隔行 ⇒ 第一行是表头；否则没有表头，所有行
+    都是数据行（手写表漏了表头）—— 这两种得分开，否则「漏了表头」会被误报
+    成「没数据行」。空行与散文都终止这张表，两张表不合并。
     """
     body = _fault_section_lines(plan)
     if body is None:
         return [], []
     rows: list[list[str]] = []
     has_header = False
-    for ln in body:
+    for i, ln in enumerate(body):
         m = _ROW_RE.match(ln)
         if not m:
-            if rows and ln.strip():
-                break                   # 表结束了（散文 / 下一张表）
+            if rows:
+                break                   # 空行或散文 ⇒ 这张表结束
             continue
         cells = [c.strip() for c in m.group(1).split("|")]
-        if not cells or all(set(c) <= set("-: =") for c in cells):
-            if len(rows) == 1:
-                has_header = True       # 第一行后面紧跟分隔行 ⇒ 第一行是表头
+        if all(set(c) <= set("-: =") for c in cells):
             continue                   # 分隔行 / 全空行
         if any("<待填" in c or "待填" in c for c in cells):
             continue                   # 模板占位行不是数据
+        if not rows:
+            has_header = (i + 1 < len(body) and _fault_sep_row(body[i + 1]))
         rows.append(cells)
     if not rows:
         return [], []
@@ -1123,8 +1137,12 @@ def _fault_need_assert(cell: str) -> bool:
 
 
 def _fault_residual_ok(raw: str) -> bool:
-    """残留判定只有两种合法写法。"""
-    return raw == "count" or bool(_RESIDUAL_COLUMN_RE.match(raw))
+    """残留判定只有两种合法写法。
+
+    `count` 与 `column` 两个关键字大小写不敏感（`Count` / `COLUMN:status=a` 都
+    收）—— 这套文法只在这里定义，写大写不是错误。列名与值集合没有大小写约束。
+    """
+    return raw.lower() == "count" or bool(_RESIDUAL_COLUMN_RE.match(raw))
 
 
 def parse_fault_rows(plan: Plan) -> list[FaultRow]:
@@ -1151,8 +1169,18 @@ def parse_fault_rows(plan: Plan) -> list[FaultRow]:
 def fault_section_errors(plan: Plan) -> list[str]:
     """故障策略节的报红列表（规格 §7 的核对规则表）。没有这一节 ⇒ 空列表。
 
-    「故障点 id 在计划里但规格编译不出」那条由 `fault_inject.compile_spec`
-    报 —— 它逐列把不合法的原因写出来，这里不重复报。
+    **与 `fault_inject.compile_spec` 有三条重叠**（本函数按计划强制的报红清单
+    报，Task 7 合并两边结果时要去重）：
+      - id 重复      —— `compile_spec` 也报（`故障点 F1：id 与前面的故障点重复`）
+      - target 不合法 —— `compile_spec` 也报（target 为空 / 通配符 / 形态不对）
+      - 期望行为为空  —— `compile_spec` 也报（`expect 列为空`）
+    前缀不同（本函数带 `故障策略：`，`compile_spec` 不带），别按整串去重。
+
+    **不重叠**的两条只有这里有：`table` / `residual` 那一对（填了一边没填
+    另一边）与 residual 格式不认识 —— `fault_inject` 根本不解析 residual。
+
+    「故障点 id 在计划里但规格编译不出」不归这里：那是就绪度检查时才知道的事
+    （规格编译在 `readiness` 里做），计划核对时无从知道。
     """
     if _fault_section_lines(plan) is None:
         return []

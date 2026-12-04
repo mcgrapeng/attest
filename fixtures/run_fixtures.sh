@@ -280,6 +280,9 @@ EOF
 # 必须跑 --fault-lane（基线一遍 + 每个故障点各一遍）—— 不跑时三条实测判据一律判
 # 未实测，样例就白建了。退出码 1：唯一阻塞项是「计划里没有不变式」，这两个样例
 # 只演示健壮性维度。
+# fault-py gate 在 have_pytest_cov（与 python-repo 同口径）：「错误路径从未被测试
+# 触达」要的是行级覆盖率，没装 pytest-cov 时它退化成 untested，钉状态的期望会
+# 假红 —— 那种情况按跳过算，不按不符算。
 
 check fault-ts src 1 have_node --plan plan.md --fault-lane <<'EOF'
 +错误路径从未被测试触达
@@ -294,8 +297,9 @@ check fault-ts src 1 have_node --plan plan.md --fault-lane <<'EOF'
 -未观测到注入事件
 EOF
 
-check fault-py src 1 have_pytest --plan plan.md --fault-lane <<'EOF'
+check fault-py src 1 have_pytest_cov --plan plan.md --fault-lane <<'EOF'
 +错误路径从未被测试触达
++2 个错误处理块都被测试触达
 +错误处理缺可观测性
 +依赖故障可容忍
 +故障行为有断言

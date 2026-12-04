@@ -218,23 +218,43 @@ def test_strip_observability_flips_unobservable() -> None:
            f"note 说清了为什么没法注入（实际：{f2['note']}）")
 
 
+def _has_pytest_cov() -> bool:
+    """pytest-cov 装了吗 —— 与 `run_fixtures.sh` 的 `have_pytest_cov` 同一口径。
+
+    这条判据要的是**行级覆盖率**（`pytest-cov`），只有 pytest 是不够的：
+    没装 pytest-cov 时覆盖率车道不产出数据，判据退化成 untested，
+    走非跳过路径会在 `after["status"] == "warn"` 上硬失败。
+    """
+    exe = shutil.which("pytest")
+    if not exe:
+        return False
+    try:
+        r = subprocess.run([exe, "--help"], capture_output=True, text=True,
+                           encoding="utf-8", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--cov" in (r.stdout or "") + (r.stderr or "")
+
+
 def test_drop_error_case_flips_unexercised() -> None:
     """R37：两个黄金 fixture 上，移除用例（保留 import）让「错误路径从未被测试触达」
     从无发现翻成 warn，同时「导出的逻辑都有测试」**不**翻（那是 drop-test 的职责）。"""
     print("\ndrop-error-case：移除用例（保留 import）⇒ 错误块不再被触达")
     ran = 0
-    for name, need in (("fault-ts", "node"), ("fault-py", "pytest")):
+    for name, ready in (("fault-ts", lambda: bool(shutil.which("node"))),
+                        ("fault-py", _has_pytest_cov)):
         repo = ROOT / "fixtures" / name
         if not repo.is_dir():
             print(f"  跳过 {name}（fixture 不在）")
             continue
-        if not shutil.which(need):
-            print(f"  跳过 {name}（本机没有 {need}，跑不出覆盖率）")
+        if not ready():
+            print(f"  跳过 {name}（本机没有 node / pytest-cov，跑不出覆盖率）")
             continue
+        before_snapshot = snapshot(repo)
         res = selfcheck.run_selfcheck("src", repo, faults=("drop-error-case",))
         f = res["faults"][0]
         if f["target"] is None:
-            # 环境缺口（没有 TS AST 后端 / 没有 pytest-cov）⇒ 如实说，不当成通过
+            # 环境缺口（没有 TS AST 后端）⇒ 如实说，不当成通过
             print(f"  跳过 {name}：{f['note'][:90]}")
             continue
         ran += 1
@@ -252,7 +272,41 @@ def test_drop_error_case_flips_unexercised() -> None:
         expect(not any(c["id"] == "uncovered-exports" for c in f["changed"]),
                f"{name}：uncovered-exports 没翻（那是 drop-test 的职责）")
         expect(res["verdict"] == "反向验证通过", f"{name}：结论是「反向验证通过」")
+        expect(snapshot(repo) == before_snapshot,
+               f"{name}：真实 fixture 仓库一个字节都没被改过")
     print(f"  （实际判定了 {ran} 个 fixture）")
+    # 这条是**承重**的：上面三条 continue 路径（fixture 不在 / 环境缺 / 没有可注入目标）
+    # 各自跳过所有 expect —— 不钉住它，缺 node、缺 pytest-cov 或缺 TS AST 后端的机器上
+    # 本用例会「全部通过」而 drop-error-case 完全没被验证过。
+    expect(ran >= 1, f"至少判定了一个 fixture（实际 {ran} 个）")
+
+
+def test_flipped_rejects_untested_baseline() -> None:
+    """R37 补：基线判不了（untested）时不得算翻红。
+
+    否则「基线的覆盖率车道挂了、注入后那次成功」会被报成「反向验证通过」——
+    `_flip_note` 已经这么说了，`_flipped` 必须同口径。
+    """
+    print("\n翻红口径：基线 untested 一律不算翻红")
+    before_untested = {"id": selfcheck.ID_UNEXERCISED, "status": "untested",
+                       "evidence": []}
+    after = {"id": selfcheck.ID_UNEXERCISED, "status": "warn",
+             "evidence": ["src/a.py:1-3 except"]}
+    for kind in ("drop-error-case", "strip-observability"):
+        expect(selfcheck._flipped(kind, before_untested, after) is False,
+               f"{kind}：基线 untested ⇒ 不算翻红")
+    before_ok = {"id": selfcheck.ID_UNEXERCISED, "status": "warn",
+                 "evidence": []}
+    expect(selfcheck._flipped("drop-error-case", before_ok, after) is True,
+           "基线可判且无发现 ⇒ 翻红")
+    expect(selfcheck._flipped("drop-error-case", before_ok,
+                              {**after, "status": "untested"}) is False,
+           "注入后仍判不了 ⇒ 不算翻红")
+    # 老口径不受影响：pass → 红
+    expect(selfcheck._flipped(
+        "drop-test", {"status": "pass", "evidence": []},
+        {"status": "fail", "evidence": []}) is True,
+        "drop-test：pass → fail 仍算翻红")
 
 
 def main() -> int:
@@ -264,6 +318,7 @@ def main() -> int:
     test_with_deps_links_dependencies()
     test_strip_observability_flips_unobservable()
     test_drop_error_case_flips_unexercised()
+    test_flipped_rejects_untested_baseline()
 
     # ---------------------------------------------------------- 黑盒
     print("黑盒：selfcheck 不 import readiness 的内部函数")

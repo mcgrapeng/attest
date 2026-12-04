@@ -22,7 +22,7 @@ const logger = {
   },
 };
 
-type Deps = { billingPort: number; dbPort: number; timeoutMs?: number };
+type Deps = { billingPort: number; dbPort: number; dbHost?: string; timeoutMs?: number };
 type Result = { ok: boolean; quota: number; saved: boolean; degraded: string[] };
 
 function getStatus(host: string, port: number, path: string,
@@ -49,9 +49,9 @@ async function reserveQuota(orderId: string, deps: Deps): Promise<number> {
   }
 }
 
-function connectDb(port: number, timeoutMs: number): Promise<void> {
+function connectDb(port: number, host: string, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
-    const sock = net.connect({ port, host: '127.0.0.1' });
+    const sock = net.connect({ port, host });
     sock.setTimeout(timeoutMs, () => sock.destroy(new Error('db timeout')));
     sock.on('connect', () => {
       sock.end();
@@ -63,7 +63,8 @@ function connectDb(port: number, timeoutMs: number): Promise<void> {
 
 async function saveOrder(orderId: string, deps: Deps): Promise<boolean> {
   try {
-    await connectDb(deps.dbPort, deps.timeoutMs ?? 300);
+    await connectDb(deps.dbPort, deps.dbHost ?? '127.0.0.1',
+                    deps.timeoutMs ?? 300);
     return true;
   } catch (err) {
     logger.error(`saveOrder 未落库（${orderId}）：${(err as Error).message}`);

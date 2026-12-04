@@ -36,14 +36,15 @@ def reserve_quota(order_id: str, billing_port: int, timeout: float = 2.0) -> int
     return 50 if status == 200 else DEFAULT_QUOTA
 
 
-def _connect_db(port: int, timeout: float) -> None:
-    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+def _connect_db(port: int, host: str, timeout: float) -> None:
+    sock = socket.create_connection((host, port), timeout=timeout)
     sock.close()
 
 
-def save_order(order_id: str, db_port: int, timeout: float = 2.0) -> bool:
+def save_order(order_id: str, db_port: int, timeout: float = 2.0,
+               db_host: str = "127.0.0.1") -> bool:
     try:
-        _connect_db(db_port, timeout)
+        _connect_db(db_port, db_host, timeout)
     except Exception as err:  # noqa: BLE001 —— 连不上就不落库，不留半成品
         logger.error("save_order 未落库（%s）：%s", order_id, err)
         return False
@@ -51,10 +52,10 @@ def save_order(order_id: str, db_port: int, timeout: float = 2.0) -> bool:
 
 
 def place_order(order_id: str, billing_port: int, db_port: int,
-                timeout: float = 2.0) -> dict:
+                timeout: float = 2.0, db_host: str = "127.0.0.1") -> dict:
     """下单：两个依赖任一挂掉都降级，绝不抛错、绝不留半成品。"""
     quota = reserve_quota(order_id, billing_port, timeout)
-    saved = save_order(order_id, db_port, timeout)
+    saved = save_order(order_id, db_port, timeout, db_host)
     degraded = []
     if quota == DEFAULT_QUOTA:
         degraded.append("billing")

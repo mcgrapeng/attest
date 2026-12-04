@@ -12,6 +12,10 @@ import threading
 from orders.service import DEFAULT_QUOTA, place_order, reserve_quota, save_order
 
 #: 订单库端口：故障点 F2 的 target（必须与 plan.md 里写的一致）。
+#:
+#: 这个端口上**有没有服务在听都无所谓** —— 断言只钉「降级了就必须不落库」，
+#: 不钉「没人听」。要一条确定会失败的数据库连接时用 ``db_host="db.invalid"``
+#: （RFC 2606 保留域名，永远解析不出来），这样基线与覆盖率都不依赖本机端口状态。
 DB_PORT = 15432
 
 
@@ -58,11 +62,12 @@ def test_place_order_billing_unreachable():
     res = place_order("A2", 1, DB_PORT)
     assert "billing" in res["degraded"], "记账服务不可达必须被认出来"
     assert res["quota"] == DEFAULT_QUOTA
-    assert res["saved"] is False, "订单库没人听 ⇒ 不落库"
     _assert_faults(res["degraded"])
 
 
 def test_each_dependency_degrades_on_its_own():
     """两个降级入口各自被直接验证一遍（不经过 place_order 的聚合）。"""
     assert reserve_quota("A3", 1) == DEFAULT_QUOTA
-    assert save_order("A3", DB_PORT) is False
+    # db.invalid 永远解析不出来 ⇒ **确定**会走 save_order 的错误处理块，
+    # 不管本机 15432 上有没有服务在听。
+    assert save_order("A3", DB_PORT, db_host="db.invalid") is False

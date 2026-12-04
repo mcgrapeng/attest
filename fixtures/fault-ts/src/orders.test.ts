@@ -9,7 +9,12 @@ import test from 'node:test';
 
 import { DEFAULT_QUOTA, placeOrder } from './orders.ts';
 
-/** 订单库端口：故障点 F2 的 target（必须与 plan.md 里写的一致）。 */
+/** 订单库端口：故障点 F2 的 target（必须与 plan.md 里写的一致）。
+ *
+ * 这个端口上**有没有服务在听都无所谓** —— 断言只钉「降级了就必须不落库」，
+ * 不钉「没人听」。要一条确定会失败的数据库连接时用 `dbHost: 'db.invalid'`
+ * （RFC 2606 保留域名，永远解析不出来），这样基线与覆盖率都不依赖本机端口状态。
+ */
 const DB_PORT = 15432;
 
 type Billing = { port: number; close: () => void };
@@ -61,6 +66,15 @@ test('下单：记账服务不可达时降级为默认额度', async () => {
   const res = await placeOrder('A2', { billingPort: 1, dbPort: DB_PORT });
   assert.ok(res.degraded.includes('billing'), '记账服务不可达必须被认出来');
   assert.strictEqual(res.quota, DEFAULT_QUOTA);
-  assert.strictEqual(res.saved, false, '订单库没人听 ⇒ 不落库');
+  assertFaults(res.degraded);
+});
+
+test('下单：订单库连不上时降级且不落库', async () => {
+  // db.invalid 永远解析不出来 ⇒ 这条用例**确定**会走 saveOrder 的错误处理块，
+  // 不管本机 15432 上有没有服务在听。
+  const res = await placeOrder('A3', { billingPort: 1, dbPort: DB_PORT,
+                                       dbHost: 'db.invalid' });
+  assert.ok(res.degraded.includes('db'), '订单库连不上必须被认出来');
+  assert.strictEqual(res.saved, false, '连不上 ⇒ 不落库');
   assertFaults(res.degraded);
 });

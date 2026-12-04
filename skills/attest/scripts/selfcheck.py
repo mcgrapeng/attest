@@ -616,7 +616,12 @@ _PY_PLACEHOLDER = "def test_selfcheck_cases_removed():\n    pass\n"
 
 
 def _skip_js_string(text: str, i: int) -> int:
-    """从开引号处跳到闭引号之后（不处理模板字符串里的嵌套反引号）。"""
+    """从开引号处跳到闭引号之后（不处理模板字符串里的嵌套反引号）。
+
+    shortcut: 不跳注释 —— `// don't` 这类注释里的撇号会被当成字符串起点，
+              扫描器会一路找闭合引号；失败方向安全（护栏会报「没有目标」，
+              不会假翻红），要修得换成真正的解析器。
+    """
     quote = text[i]
     j = i + 1
     while j < len(text):
@@ -755,12 +760,16 @@ def _flipped(kind: str, before: dict | None, after: dict | None) -> bool:
 
     `EVIDENCE_BASED_KINDS` 走**证据条目**口径：那两条判据的 status 恒为 warn /
     untested（静态信号不单独支撑「通过」），永远不会出现 pass ⇒ 判
-    「无发现（evidence 为空）→ 有发现（evidence 非空且状态在红档）」。
+    「基线可判且无发现 → 有发现且状态在红档」。**基线是 `untested` 一律不算**：
+    基线判不了就无法演示翻红（否则「基线的覆盖率车道挂了、注入后那次成功」
+    会被报成「反向验证通过」）—— 与 `_flip_note` 的口径一致。
     """
     if not before or not after:
         return False
     if kind in EVIDENCE_BASED_KINDS:
-        return (not before.get("evidence") and bool(after.get("evidence"))
+        return (before.get("status") in ("pass", "warn")
+                and not before.get("evidence")
+                and bool(after.get("evidence"))
                 and after.get("status") in RED_STATUS)
     return before.get("status") == "pass" and after.get("status") in RED_STATUS
 

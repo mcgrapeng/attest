@@ -26,8 +26,9 @@
    换成一端永不写数据的 socketpair —— 宿主自己设的 socket 超时是唯一出口，对端
    提前关连接也拿不到别的结论。
 
-零第三方依赖：只用 Python 标准库；`http.client` / `pathlib` / `socket` / `json`
-全部**惰性导入**，基线跑（没有规格）时补丁对解释器启动的负担只有 `os` / `sys`。
+零第三方依赖：只用 Python 标准库；`http.client` / `pathlib` / `socket` / `json` /
+`traceback` / `fcntl` / `importlib` 全部**惰性导入**，基线跑（没有规格）时补丁对解释器启动的
+负担只有 `builtins` / `errno` / `os` / `sys` / `threading`。
 
 `after` 的语义：第 `after + 1` 次匹配**起**注入（after=0 ⇒ 第一次就注入）。
 注入是持续性的：故障一旦生效，后续每次匹配都继续注入 —— 只注入一次的话，
@@ -37,6 +38,7 @@ import builtins
 import errno
 import os
 import sys
+import threading
 
 ENV_SPEC = "ATTEST_FAULT_SPEC"
 ENV_LOG = "ATTEST_FAULT_LOG"
@@ -67,6 +69,8 @@ _ORIG_OS_WRITE = os.write
 
 _INSTALLED: set[str] = set()
 _LOGGED_UNSUPPORTED: set[str] = set()
+#: `after` 计数的锁（多线程宿主会并发命中同一个故障点）。
+_COUNT_LOCK = threading.Lock()
 #: [{spec: {id, kind, mode, target, after}, count: 0}]
 _FAULTS: list[dict] = []
 _LOG_PATH = ""
@@ -128,9 +132,15 @@ def _log_unsupported(f: dict, reason: str) -> None:
 
 
 def _should_inject(f: dict) -> bool:
-    """第 after + 1 次匹配起注入。"""
-    f["count"] += 1
-    return f["count"] > f["spec"]["after"]
+    """第 after + 1 次匹配起注入。
+
+    计数必须加锁：多线程宿主里 `count += 1` 竞态会把 `after` 边界偏一格（两个线程
+    同时读到同一个值 ⇒ 该注入的那次没注入）。`_log_event` 本身是安全的（`O_APPEND`
+    + 一次 write），影响面只在 `after` 精度。
+    """
+    with _COUNT_LOCK:
+        f["count"] += 1
+        return f["count"] > f["spec"]["after"]
 
 
 def _pick(kind: str, modes, matches):
@@ -370,12 +380,34 @@ def _port_of_cursor(cursor) -> str:
     return ""
 
 
-def _install_query_failed(f: dict) -> None:
+#: 已经拦过的游标类 —— 同一个类被两个模块暴露时只包一层。
+_PATCHED_CURSORS: set = set()
+
+
+def _install_query_failed() -> None:
+    """给带端口的驱动装 `Cursor.execute` 拦截；装不上就如实记 `unsupported`。
+
+    三件事不能出错：
+
+    1. **赋值本身会抛**：`psycopg` / `psycopg2` 暴露的 `Cursor` 是 C 扩展类型，
+       `cursor.execute = …` 抛 `TypeError: can't set attributes of built-in/extension type`。
+       不接住的话异常会一路冒到模块级 handler，`_install_file()` 与收尾的 `unsupported`
+       清扫都不会执行 ⇒ 只装了一半的故障集（file 故障静默没装上）。
+    2. **每个游标类只包一层**：两个 `db query_failed` 故障不该在同一个 `execute` 上叠
+       N 层 wrapper（共享端口时只有最后一个故障的错误会浮现）。
+    3. **`sqlite3` 只探测、不拦**：嵌入式驱动没有端口可匹配 target，无条件拦会误伤宿主
+       自己的所有 sqlite 查询。但 reason 必须点名它，否则下游分不清「只有 sqlite」与
+       「根本没有 DB 驱动」。
+    """
     import importlib
 
-    target = f["spec"]["target"]
+    faults = [f for f in _FAULTS
+              if f["spec"]["kind"] == "db" and f["spec"]["mode"] == "query_failed"]
+    if not faults:
+        return
+
     patched = 0
-    missing = []
+    missing: list[str] = []
     for name in ("psycopg", "psycopg2"):
         try:
             mod = importlib.import_module(name)
@@ -389,23 +421,42 @@ def _install_query_failed(f: dict) -> None:
         if not callable(orig):
             missing.append("%s（没有可拦的 Cursor.execute）" % name)
             continue
+        if cursor in _PATCHED_CURSORS:
+            patched += 1  # 同一个游标类已经被前面的模块拦过了
+            continue
         err_cls = (getattr(mod, "OperationalError", None) or getattr(mod, "Error", None)
                    or RuntimeError)
 
-        def impl(args, kw, _f=f, _target=target, _err=err_cls):
+        def impl(args, kw, _err=err_cls):
             port = _port_of_cursor(args[0])
-            if port != _target or not _should_inject(_f):
-                return _PASS
-            _log_injected(_f)
-            return _err("attest 注入：query_failed")
+            for f in faults:
+                if port != f["spec"]["target"] or not _should_inject(f):
+                    continue
+                _log_injected(f)
+                return _err("attest 注入：query_failed")
+            return _PASS
 
-        cursor.execute = _wrap(orig, impl)
+        try:
+            cursor.execute = _wrap(orig, impl)
+        except Exception as e:
+            # C 扩展类型拒绝属性赋值 —— 这个驱动拦不了，但绝不能让异常中止剩下的安装。
+            missing.append("%s（拦不了：%r）" % (name, e))
+            continue
+        _PATCHED_CURSORS.add(cursor)
         patched += 1
-    if patched == 0:
-        _log_unsupported(f, "目标仓库找不到可拦的驱动（%s），db query_failed 拦不到"
-                         % "、".join(missing))
-    else:
+
+    if patched:
         _INSTALLED.add("db:query_failed")
+        return
+
+    try:
+        import sqlite3  # noqa: F401
+        embedded = "；sqlite3 可导入，但它是嵌入式驱动，没有端口可匹配 target，拦不了"
+    except Exception as e:
+        embedded = "；sqlite3 也不可用（%r）" % (e,)
+    for f in faults:
+        _log_unsupported(f, "目标仓库找不到可拦的带端口驱动（%s）%s，db query_failed 拦不到"
+                         % ("、".join(missing), embedded))
 
 
 def _install_db() -> None:
@@ -427,7 +478,8 @@ def _install_db() -> None:
                 _log_unsupported(f, "socket.socket.connect 不可用，db connect_refused 拦不到")
     for f in _FAULTS:
         if f["spec"]["kind"] == "db" and f["spec"]["mode"] == "query_failed":
-            _install_query_failed(f)
+            _install_query_failed()
+            break
 
 
 # ------------------------------------------------------------------ file

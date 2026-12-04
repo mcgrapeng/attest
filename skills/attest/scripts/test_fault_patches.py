@@ -570,6 +570,30 @@ except Exception as e:
 
 PY_SCRIPT_OK = "print('OK')\n"
 
+#: 证明补丁真的加载了（断言入口在）+ 写一次文件（证明 file 故障装上了）。
+PY_SCRIPT_PROBE_ENTRY = """
+import builtins
+import sys
+print("ENTRY:%s" % type(getattr(builtins, "__attest_assert_fault", None)).__name__)
+try:
+    with open(sys.argv[1], "w") as f:
+        f.write("x")
+    print("WROTE")
+except OSError as e:
+    print("ERR:%s:%s" % (type(e).__name__, e.errno))
+"""
+
+#: sqlite-only 目标仓库的宿主：真的用 sqlite3 跑一条查询（证明没被无条件拦掉）。
+PY_SCRIPT_SQLITE = """
+import sqlite3
+import sys
+con = sqlite3.connect(":memory:")
+cur = con.cursor()
+cur.execute("SELECT 1")
+print("SQLITE:%s" % cur.fetchone()[0])
+con.close()
+"""
+
 PY_SCRIPT_ASSERT = """
 import builtins
 builtins.__attest_assert_fault("F1")
@@ -645,6 +669,15 @@ class Cursor:
 
 #: 假驱动：import 就失败 —— 模拟「目标仓库没有可用驱动」。
 FAKE_DRIVER_BROKEN = "raise ImportError('attest: 模拟目标仓库没有可用驱动')\n"
+
+#: 假驱动：`Cursor` 指向**真实扩展类型**（sqlite3.Cursor 有 execute，但拒绝属性赋值）——
+#: 模拟真 psycopg2 的形状。赋值必须被接住，否则异常会中止 `_install_file()`。
+FAKE_PSYCOPG2_EXTENSION_CURSOR = """
+import sqlite3
+
+Cursor = sqlite3.Cursor
+OperationalError = RuntimeError
+"""
 
 #: 目标仓库自己的 sitecustomize.py —— 补丁目录必须排在它前面。
 REPO_SITECUSTOMIZE = "import sys\nsys.stderr.write('REPO-SITECUSTOMIZE\\n')\n"
@@ -1253,6 +1286,60 @@ def test_python_patch_records_unsupported() -> None:
     expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
 
 
+def test_python_patch_driver_patch_failure_does_not_abort_install() -> None:
+    print("\n驱动的 Cursor 是 C 扩展类型（赋值会抛）：必须记 unsupported，且不能中止后面的安装")
+    root = mkdtemp("attest-ext-cursor-")
+    # Cursor 指向真实的扩展类型 —— 有 execute，但 `cursor.execute = …` 抛 TypeError。
+    (root / "psycopg2.py").write_text(FAKE_PSYCOPG2_EXTENSION_CURSOR, encoding="utf-8")
+    (root / "psycopg.py").write_text(FAKE_DRIVER_BROKEN, encoding="utf-8")
+    log = STATE / "py-ext-cursor.jsonl"
+    script = write_script("py-probe-ext.py", PY_SCRIPT_PROBE_ENTRY)
+    victim = STATE / "py-ext-victim.txt"
+    # 两个故障：query_failed（驱动拦不了）+ file write_failed（必须照旧装上）。
+    spec = dump_spec([
+        FaultSpec(id="F30", kind="db", mode="query_failed", target="5432"),
+        FaultSpec(id="F31", kind="file", mode="write_failed", target=str(STATE) + "/"),
+    ])
+    proc, _ = run_python(script, spec=spec, log=log, args=(str(victim),),
+                         extra_path=(root,))
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("F30", "")
+    expect("ENTRY:function" in proc.stdout, f"补丁加载了（{proc.stdout.strip()!r}）")
+    # 关键：file 故障必须仍然装上 —— 赋值抛异常不能中止 `_install_file()`。
+    expect("ERR:OSError:5" in proc.stdout,
+           f"file 故障照旧装上（{proc.stdout.strip()!r}）")
+    expect(not victim.exists(), "目标文件没被写出来")
+    expect(parsed.injected == {"F31"}, f"injected == {{F31}}（实际 {parsed.injected}）")
+    # 关键：query_failed 记的是 unsupported，不是 error。
+    expect("F30" in parsed.unsupported,
+           f"query_failed 记 unsupported（实际 {parsed.unsupported}）")
+    expect("psycopg2" in reason and "拦不了" in reason,
+           f"reason 点名哪个驱动拦不了、为什么（实际 {reason!r}）")
+    expect(not parsed.errors, f"没有 error 事件（实际 {parsed.errors}）")
+    expect(proc.returncode == 0, f"宿主没崩（退出码 {proc.returncode}）")
+
+
+def test_python_patch_sqlite_only_repo_reason_names_sqlite() -> None:
+    print("\nsqlite-only 目标仓库：reason 必须点名 sqlite 并说明嵌入式驱动没有端口可匹配")
+    root = mkdtemp("attest-sqlite-only-")
+    (root / "psycopg.py").write_text(FAKE_DRIVER_BROKEN, encoding="utf-8")
+    (root / "psycopg2.py").write_text(FAKE_DRIVER_BROKEN, encoding="utf-8")
+    log = STATE / "py-sqlite-only.jsonl"
+    script = write_script("py-sqlite.py", PY_SCRIPT_SQLITE)
+    proc, _ = run_python(script, spec=spec_of("F32", "db", "query_failed", "5432"),
+                         log=log, extra_path=(root,))
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("F32", "")
+    expect("sqlite3" in reason, f"reason 点名 sqlite（实际 {reason!r}）")
+    expect("嵌入式" in reason and "端口" in reason,
+           f"reason 说明嵌入式驱动没有端口可匹配（实际 {reason!r}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"没有 error 事件（实际 {parsed.errors}）")
+    # 没拦 sqlite ⇒ 宿主自己的 sqlite 查询照常跑（精确匹配没被放宽）。
+    expect("SQLITE:1" in proc.stdout, f"宿主的 sqlite 查询照常（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 0, f"宿主没崩（退出码 {proc.returncode}）")
+
+
 def test_python_patch_unknown_kind_mode_records_unsupported() -> None:
     print("\n补丁不认识 kind:mode：必须记 unsupported，不能静默不注入")
     log = STATE / "py-unknown-mode.jsonl"
@@ -1370,15 +1457,27 @@ def test_python_patch_sitecustomize_precedence() -> None:
     root = mkdtemp("attest-repo-sitecustomize-")
     (root / "sitecustomize.py").write_text(REPO_SITECUSTOMIZE, encoding="utf-8")
     log = STATE / "py-precedence.jsonl"
-    script = write_script("py-ok-precedence.py", PY_SCRIPT_OK)
-    proc, _ = run_python(script, spec=spec_of("F24", "db", "connect_refused", "5432"),
-                         log=log, extra_path=(root,))
+    script = write_script("py-probe-precedence.py", PY_SCRIPT_PROBE_ENTRY)
+    victim = STATE / "py-precedence-victim.txt"
+    # 规格里放一个补丁不认识的 kind:mode ⇒ 补丁**必然**写一条 unsupported 事件；
+    # 再配一个 file 故障 ⇒ 证明拦截器也装上了。断言不再是「空集 == 空集」。
+    spec = dump_spec([
+        FaultSpec(id="FX", kind="smtp", mode="boom", target="mail.internal"),
+        FaultSpec(id="F24", kind="file", mode="write_failed", target=str(STATE) + "/"),
+    ])
+    proc, _ = run_python(script, spec=spec, log=log, args=(str(victim),),
+                         extra_path=(root,))
     parsed = parse_log(log)
     expect("REPO-SITECUSTOMIZE" not in proc.stderr,
            f"目标仓库的 sitecustomize 没被加载（实际 {proc.stderr.strip()[:160]!r}）")
-    expect("OK" in proc.stdout, f"宿主照常跑完（{proc.stdout.strip()!r}）")
-    expect(parsed.injected == set() and parsed.unsupported == {},
-           f"补丁的事件照旧落盘（实际 injected={parsed.injected} unsupported={parsed.unsupported}）")
+    expect("ENTRY:function" in proc.stdout,
+           f"补丁的断言入口在（{proc.stdout.strip()!r}）")
+    expect("ERR:OSError:5" in proc.stdout,
+           f"补丁的拦截器装上了（{proc.stdout.strip()!r}）")
+    expect(parsed.unsupported.get("FX", "").endswith("smtp:boom"),
+           f"补丁的事件照旧落盘（实际 {parsed.unsupported}）")
+    expect(parsed.injected == {"F24"}, f"injected == {{F24}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
 
 
 def test_python_patch_does_not_write_target_repo() -> None:
@@ -1430,6 +1529,8 @@ def main() -> int:
         test_python_patch_db_connect_refused(port)
         test_python_patch_query_failed_injects_with_fake_driver()
         test_python_patch_records_unsupported()
+        test_python_patch_driver_patch_failure_does_not_abort_install()
+        test_python_patch_sqlite_only_repo_reason_names_sqlite()
         test_python_patch_unknown_kind_mode_records_unsupported()
         test_python_patch_file_write_failed()
         test_python_patch_file_after_semantics()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """回归测试：五条健壮性判据（规格 §5）+ 报告子块 + 结论行计数 + 退出码语义。
 
-盯九件事：
+盯十件事：
 
 1. 五条判据都在，名字逐字对，前两条 `static`、后三条 `executed`。
 2. 两条静态判据**永不 fail** —— 有缺口时是 `warn`，缺数据/缺能力时是 `untested`。
@@ -12,8 +12,10 @@
 5. 5.3 归因严格按「基线绿 + 注入后红」判，不看失败文本。
 6. 提供了规格却一个故障都没注入成功（既无 injected 也无 unsupported 也无 error）
    是**阻塞项**，不是未实测。
-7. `unsupported` 是未实测（工具能力边界），不是阻塞。
-8. 5.5 读 `rows_before` / `rows_after` 的**按表 dict**（R27），`detail` 写明查哪个库。
+7. `unsupported` 是未实测（工具能力边界），不是阻塞；**部分** unsupported 时整条
+   5.3 降为 `warn`（R33）—— 部分没测到不能报 `pass`。
+8. 5.5 读 `rows_before` / `rows_after` 的**按表 dict**（R27），`detail` 写明查哪个库；
+   `count` 与 `column:` 两种残留判定**同口径**（注入后不得超过注入前，R32）。
 9. 判据表 25 条，中英名与代码打印的逐字一致；两条静态判据的证据不截断。
 
     python3 skills/attest/scripts/test_fault_criteria.py
@@ -337,7 +339,7 @@ def test_tolerated_without_assertion_is_warn() -> None:
 
 
 def test_no_half_state_reads_per_table_rows() -> None:
-    print("\n#10 5.5 读按表的 dict（R27）；count 与 column: 两种残留判定")
+    print("\n#10 5.5 读按表的 dict（R27）；count 残留按注入前后对比")
     rows = parse_fault_rows(plan_of(PLAN))
     ok = lane_of(run_of("F1", rows_before={"refresh_token": 3},
                         rows_after={"refresh_token": 3}))
@@ -359,29 +361,73 @@ def test_no_half_state_reads_per_table_rows() -> None:
     c4 = R.check_no_half_state(none, rows, section=True)
     expect(c4.status == "untested" and "DATABASE_URL" in c4.detail,
            f"查不了库 ⇒ 未实测并写明查哪个库（实际 {c4.status}）")
-    col_plan = plan_of(PLAN.replace("| count |", "| column:status=pending |"))
-    col_rows = parse_fault_rows(col_plan)
-    c5 = R.check_no_half_state(
-        lane_of(run_of("F1", rows_before={"refresh_token": 0},
-                       rows_after={"refresh_token": 2})),
-        col_rows, section=True)
-    expect(c5.status == "fail" and "中间态" in " ".join(c5.evidence),
-           f"column: 残留、故障后出现中间态 ⇒ 阻塞项（实际 {c5.status}）")
-    c6 = R.check_no_half_state(
-        lane_of(run_of("F1", rows_before={"refresh_token": 0},
-                       rows_after={"refresh_token": 0})),
-        col_rows, section=True)
-    expect(c6.status == "pass", f"column: 残留、零命中 ⇒ 通过（实际 {c6.status}）")
     c7 = R.check_no_half_state(None, [], section=True)
     expect(c7.status == "untested" and "不适用" in c7.detail,
            f"没声明检查状态表 ⇒ 不适用（实际 {c7.status}）")
+
+
+def test_column_residual_compares_before_and_after() -> None:
+    print("\n#11 R32：column: 残留与 count 同口径 —— 注入后不得超过注入前")
+    rows = parse_fault_rows(plan_of(PLAN.replace("| count |",
+                                                 "| column:status=pending |")))
+    same = lane_of(run_of("F1", rows_before={"refresh_token": 3},
+                          rows_after={"refresh_token": 3}))
+    c1 = R.check_no_half_state(same, rows, section=True)
+    expect(c1.status == "pass",
+           f"注入前已有 3 行中间态、注入后仍是 3 行 ⇒ 通过（实际 {c1.status}）")
+    expect("3 → 3" in " ".join(c1.evidence),
+           f"evidence 给出前后行数（{' '.join(c1.evidence)[:70]}）")
+    fewer = lane_of(run_of("F1", rows_before={"refresh_token": 3},
+                           rows_after={"refresh_token": 1}))
+    expect(R.check_no_half_state(fewer, rows, section=True).status == "pass",
+           "注入后中间态行数减少 ⇒ 通过")
+    grew = lane_of(run_of("F1", rows_before={"refresh_token": 0},
+                          rows_after={"refresh_token": 2}))
+    c2 = R.check_no_half_state(grew, rows, section=True)
+    expect(c2.status == "fail",
+           f"注入前 0 行、注入后 2 行 ⇒ 仍是阻塞项（实际 {c2.status}）")
+    expect("0 → 2" in " ".join(c2.evidence) and "中间态" in " ".join(c2.evidence),
+           f"evidence 点名新增的中间态（{' '.join(c2.evidence)[:80]}）")
+
+
+def test_partial_injection_downgrades_to_warn() -> None:
+    print("\n#12 R33：只要有故障点没被注入，5.3 就降为 warn（不报 pass）")
+    mixed = lane_of(run_of("F1"), run_of("F2"),
+                    run_of("F3", injected=False, asserted=False,
+                           unsupported="该依赖未被拦截：目标仓库只有 sqlite"))
+    c = R.check_fault_tolerated(mixed, section=True)
+    expect(c.status == "warn",
+           f"2 容忍 + 1 unsupported ⇒ warn，不是 pass（实际 {c.status}）")
+    expect("F3" in c.detail,
+           f"detail 点名没被注入的那条故障点（{c.detail[:90]}）")
+    expect("不能报通过" in c.detail, "detail 说清了为什么不是通过")
+    expect(c.evidence_kind == "executed", "已注入的那部分是实测出来的")
+    all_ok = lane_of(run_of("F1"), run_of("F2"))
+    expect(R.check_fault_tolerated(all_ok, section=True).status == "pass",
+           "全部声明的故障点都被注入且容忍 ⇒ 仍是 pass")
+    red = lane_of(run_of("F1", green=False),
+                  run_of("F3", injected=False, asserted=False,
+                         unsupported="该依赖未被拦截"))
+    expect(R.check_fault_tolerated(red, section=True).status == "fail",
+           "有注入且测试从绿变红 ⇒ 仍是阻塞项（unsupported 不掩盖它）")
+    all_unsup = lane_of(run_of("F1", injected=False, asserted=False,
+                               unsupported="该依赖未被拦截"),
+                        run_of("F2", injected=False, asserted=False,
+                               unsupported="该依赖未被拦截"))
+    c2 = R.check_fault_tolerated(all_unsup, section=True)
+    expect(c2.status == "untested",
+           f"全部 unsupported ⇒ 仍是未实测（实际 {c2.status}）")
+    setup = lane_of(baseline_green=False, baseline_detail="",
+                    setup_error="故障策略：故障点 F1：target 列不合法")
+    expect(R.check_fault_tolerated(setup, section=True).status == "untested",
+           "setup_error 非空 ⇒ 仍是未实测（R29）")
 
 
 # ---------------------------------------------------------------- 11 报告与判据表
 
 
 def test_static_evidence_not_truncated() -> None:
-    print("\n#11 两条静态判据的证据不截断（其余判据仍截到 6 条）")
+    print("\n#13 两条静态判据的证据不截断（其余判据仍截到 6 条）")
     many = [f"src/app.py:{i}-{i} except" for i in range(1, 13)]
     static = R.Check("error_paths_unexercised", "错误路径从未被测试触达",
                      "warn", "12 个块", many, evidence_kind="static")
@@ -396,7 +442,7 @@ def test_static_evidence_not_truncated() -> None:
 
 
 def test_report_sub_block_and_counts() -> None:
-    print("\n#12 报告子块逐点列注入方式与断言标记")
+    print("\n#14 报告子块逐点列注入方式与断言标记")
     lane = lane_of(run_of("F1", asserted=True),
                    run_of("F2", injected=False, asserted=False,
                           unsupported="该依赖未被拦截：目标仓库只有 sqlite"))
@@ -420,7 +466,7 @@ def test_report_sub_block_and_counts() -> None:
 
 
 def test_criteria_table_count_is_25() -> None:
-    print("\n#13 判据表 20 → 25，中英名与代码打印的逐字一致")
+    print("\n#15 判据表 20 → 25，中英名与代码打印的逐字一致")
     out = subprocess.run(
         [sys.executable, str(HERE / "readiness.py"), "src",
          "--repo", str(ROOT / "fixtures" / "ts-colocated"), "--json"],
@@ -458,7 +504,7 @@ def test_criteria_table_count_is_25() -> None:
 
 
 def test_end_to_end_lane_and_exit_code() -> None:
-    print("\n#14 端到端：真跑一次故障车道，报告子块与结论行计数都对")
+    print("\n#16 端到端：真跑一次故障车道，报告子块与结论行计数都对")
     if not shutil.which("node"):
         print("  跳过（本机没有 node）")
         return
@@ -540,6 +586,8 @@ def main() -> int:
                test_setup_error_wins_over_baseline_green,
                test_tolerated_without_assertion_is_warn,
                test_no_half_state_reads_per_table_rows,
+               test_column_residual_compares_before_and_after,
+               test_partial_injection_downgrades_to_warn,
                test_static_evidence_not_truncated,
                test_report_sub_block_and_counts,
                test_criteria_table_count_is_25,

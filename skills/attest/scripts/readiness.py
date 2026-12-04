@@ -1678,16 +1678,28 @@ def check_fault_tolerated(lane: FaultLaneResult | None, *,
                      "注入后变红的：修代码让降级行为符合计划声明；"
                      "没注入成功的：修规格的 target 或注入器配置",
                      evidence_kind="executed")
-    if tolerated:
-        extra = (f"；另有 {len(unsupported)} 个故障点该依赖不被拦截（未实测）"
-                 if unsupported else "")
-        return Check(key, title, "pass",
-                     f"{len(tolerated)}/{len(lane.runs)} 个故障点注入后测试仍绿{extra}",
-                     ev, evidence_kind="executed")
-    return Check(key, title, "untested",
-                 f"{len(unsupported)} 个故障点该依赖不被拦截"
-                 f"（补丁如实记了 unsupported —— 工具能力边界，不是产品缺陷）",
-                 ev, evidence_kind="untested")
+    if unsupported:
+        ids = "、".join(r.fault_id for r in unsupported)
+        if tolerated:
+            # R33：unsupported 意味着那几个故障点**根本没被测**，而这条判据叫
+            # 「依赖故障可容忍」—— 部分没测就报 pass 是过度报绿，与「未实测不等于
+            # 通过」冲突。降成 warn：与 5.4「容忍但无断言」同档，不阻塞但明说。
+            return Check(key, title, "warn",
+                         f"{len(tolerated)}/{len(lane.runs)} 个故障点注入后测试仍绿，"
+                         f"但有 {len(unsupported)} 个故障点没被注入（{ids}）"
+                         f"⇒ 有一部分根本没测到，不能报通过",
+                         ev,
+                         "给没被注入的故障点换用补丁拦得住的 target，"
+                         "或确认该依赖本就不在第一期拦截范围内",
+                         evidence_kind="executed")
+        return Check(key, title, "untested",
+                     f"{len(unsupported)} 个故障点该依赖不被拦截（{ids}；"
+                     f"补丁如实记了 unsupported —— 工具能力边界，不是产品缺陷）",
+                     ev, evidence_kind="untested")
+    return Check(key, title, "pass",
+                 f"{len(tolerated)}/{len(lane.runs)} 个故障点注入后测试仍绿"
+                 f"（全部声明的故障点都被注入且容忍）",
+                 ev, evidence_kind="executed")
 
 
 def check_fault_asserted(lane: FaultLaneResult | None,
@@ -1784,13 +1796,15 @@ def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
                            f"没连上库、没装 psql 或表不存在）")
             continue
         b, a = before[row.table], after[row.table]
+        # R32：两种残留判定**同口径** —— 注入后不得超过注入前。`column:` 要求「零
+        # 命中」会让注入前本来就有中间态行的仓库拿到永久阻塞项，而那些行不是这次
+        # 故障造成的；这条判据问的是「故障有没有造出半成品状态」。
+        good = a <= b
         if row.residual.strip().lower() == "count":
-            good = a <= b
             why = f"{row.table} 行数 {b} → {a}" + ("" if good else "（增加了）")
         else:
-            good = a == 0
-            why = (f"{row.table} 命中残留判定 {row.residual!r} 的行数 {a}"
-                   + ("" if good else "（故障后出现了中间态）"))
+            why = (f"{row.table} 命中残留判定 {row.residual!r} 的行数 {b} → {a}"
+                   + ("" if good else "（故障后出现了新的中间态）"))
         (ok if good else bad).append(f"{row.id}：{why}")
     if bad:
         return Check(key, title, "fail",

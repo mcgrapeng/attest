@@ -1287,10 +1287,26 @@ function analyzeFiles(backend, files) {
 }
 
 // 错误处理块（error_blocks 模式）：出错了会走进去的那一段。
-// 三类节点：CatchClause / Promise 的 `.catch(...)` / `!== null` 的错误检查。
+// 三类节点：CatchClause / Promise 的 `.catch(...)` / `err !== null` 这类错误检查。
 // observable = 块里有没有把错误记下来的调用（关键词子串匹配，与 Python 侧同一份表）。
 const OBSERVABLE_WORDS = ["log", "logger", "warn", "error", "report", "emit",
                           "track", "metric", "span"];
+
+// 空值守卫（`user !== null`）不是错误处理 —— 只有另一侧是**错误标识符**才算。
+const ERROR_NAMES = new Set([
+  "err", "error", "e", "ex", "exc", "exception", "failure", "fail",
+  "problem", "cause", "reason",
+]);
+
+// 错误标识符：标识符本身，或属性路径的末段（`result.error` ⇒ error）。
+function errorNameOf(SK, n) {
+  if (!n) return "";
+  if (n.kind === SK.Identifier) return (text(n) || "").toLowerCase();
+  if (n.kind === SK.PropertyAccessExpression) {
+    return (text(n.name) || "").toLowerCase();
+  }
+  return "";
+}
 
 function observableName(name) {
   const low = String(name == null ? "" : name).toLowerCase();
@@ -1368,12 +1384,18 @@ function collectErrorBlocks(backend, files) {
         }
       } else if (k === SK.BinaryExpression) {
         const op = opText(node);
-        if ((op === "!==" || op === "!=") && (isNull(node.left) || isNull(node.right))) {
-          // 块取包住这个检查的 if —— 光看表达式永远判不出「错误有没有被记下来」
-          const p = node.parent;
-          const target = (p && p.kind === SK.IfStatement && p.expression === node)
-            ? p : node;
-          push("errcheck", target, firstLine(node));
+        if (op === "!==" || op === "!=") {
+          // 恰好一侧是 null、另一侧是错误标识符才算；两侧都是 null 什么也没比
+          const leftNull = isNull(node.left);
+          const rightNull = isNull(node.right);
+          const other = leftNull ? node.right : node.left;
+          if (leftNull !== rightNull && ERROR_NAMES.has(errorNameOf(SK, other))) {
+            // 块取包住这个检查的 if —— 光看表达式永远判不出「错误有没有被记下来」
+            const p = node.parent;
+            const target = (p && p.kind === SK.IfStatement && p.expression === node)
+              ? p : node;
+            push("errcheck", target, firstLine(node));
+          }
         }
       }
       backend.forEachChild(node, visit);

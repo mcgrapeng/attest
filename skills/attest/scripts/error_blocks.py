@@ -8,7 +8,8 @@
 种类（两侧共用一张表）：
 
     Python：except（`except X:` 整个 handler）/ raise（`raise ...` 语句）
-    TS/JS ：catch（CatchClause）/ reject（`.catch(...)`）/ errcheck（`!== null` 检查）
+    TS/JS ：catch（CatchClause）/ reject（`.catch(...)`）/
+            errcheck（`err !== null` 这类对**错误标识符**的空值检查；`user !== null` 不算）
 
 等级按**文件构成**判定：全是 Python ⇒ L3（标准库 `ast`，不需要任何后端）；
 含 TS/JS 且后端可用 ⇒ L3；含 TS/JS 但后端不可用 ⇒ L2。降级只影响 TS/JS 那一侧

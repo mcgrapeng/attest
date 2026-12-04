@@ -219,6 +219,35 @@ def test_ts_catch_block_via_backend() -> None:
     expect(all(b.file == "src/a.ts" for b in an.blocks), "块都归属到 TS 文件")
 
 
+def test_errcheck_requires_error_identifier() -> None:
+    print("\nerrcheck：只有「null vs 错误标识符」才算错误检查，空值守卫不算")
+    backend = _find_backend()
+    if backend is None:
+        print("  skip 本机没有可用的 TypeScript 后端")
+        return
+    cases = [
+        # (源码, 期望块数, 期望 observable；None = 不查)
+        ("if (user !== null) { save(user); }", 0, None),
+        ("if (err !== null) { log(err); }", 1, True),
+        ("if (result.error !== null) { report(result.error); }", 1, None),
+        ("if (null !== null) { x(); }", 0, None),
+    ]
+    for stmt, want, want_observable in cases:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "src/a.ts", f"function f() {{\n  {stmt}\n}}\n")
+            an = extract_error_blocks(root, ["src/a.ts"])
+        got = an.blocks
+        expect(len(got) == want, f"{stmt} ⇒ {want} 个块（实际 {len(got)}）")
+        if want and got and want_observable is not None:
+            expect(got[0].kind == "errcheck" and got[0].observable == want_observable,
+                   f"{stmt} ⇒ errcheck 且 observable={want_observable}"
+                   f"（实际 {got[0].kind} / {got[0].observable}）")
+        if want and got:
+            expect(got[0].kind == "errcheck", f"{stmt} 的块种类是 errcheck"
+                                              f"（实际 {got[0].kind}）")
+
+
 def test_dataclasses_have_briefed_fields() -> None:
     print("\n数据模型：字段与简报一致")
     b = ErrorBlock(file="a.py", start_line=1, end_line=2, kind="except",
@@ -245,6 +274,7 @@ def main() -> int:
     test_ts_no_backend_degrades_to_l2()
     test_ts_no_backend_keeps_python_blocks()
     test_ts_catch_block_via_backend()
+    test_errcheck_requires_error_identifier()
     test_dataclasses_have_briefed_fields()
     print()
     if FAILURES:

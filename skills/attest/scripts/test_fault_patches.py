@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Node 注入补丁（fault_patch_node.js）的回归测试。
+
+这个维度最容易出的 bug 是**静默失效**：补丁没生效、故障没注入、测试照样绿。
+所以每个用例都起**真实 node 子进程**（`NODE_OPTIONS=--require <补丁>`），并且
+一律用 `fault_inject.parse_log` 读观测日志 —— 补丁写的事件必须能被下游读出来。
+
+盯六件事：
+
+1. **三类故障真注入** —— http / db / file 各有命中用例，log 里有 `injected`。
+2. **target 精确匹配** —— 不匹配的目标（`billing.internal` vs `127.0.0.1`）
+   不许被拦，否则会把故障打到 npm / vitest 这些宿主自己的请求上。
+3. **拦不到就记 `unsupported`** —— 目标仓库没装 `pg` 时必须如实记，不能静默
+   不注入（那会被下游判成「没故障所以绿」）。
+4. **fail-safe** —— 规格是坏 JSON 时宿主照常跑完，log 里有一条 `error`；
+   基线跑（没有规格）补丁必须是完全静默的 no-op。
+5. **`after` 语义** —— 第 `after + 1` 次匹配起注入。
+6. **补丁不写目标仓库** —— 跑完模拟的目标仓库目录必须还是空的。
+
+    python3 skills/attest/scripts/test_fault_patches.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from fault_inject import (  # noqa: E402
+    ENV_LOG,
+    ENV_SPEC,
+    NODE_PATCH_NAME,
+    FaultSpec,
+    dump_spec,
+    node_patch_path,
+    parse_log,
+)
+
+FAILURES: list[str] = []
+TMPDIRS: list[Path] = []
+
+
+def expect(cond: bool, label: str) -> None:
+    print(f"  {'ok  ' if cond else 'FAIL'} {label}")
+    if not cond:
+        FAILURES.append(label)
+
+
+def mkdtemp(prefix: str) -> Path:
+    p = Path(tempfile.mkdtemp(prefix=prefix))
+    TMPDIRS.append(p)
+    return p
+
+
+# ---------------------------------------------------------------- 夹具
+
+#: 脚本与状态放这里；REPO 是模拟的「目标仓库」，补丁不许往里写任何东西。
+ROOT = mkdtemp("attest-fault-patch-")
+SCRIPTS = ROOT / "scripts"
+STATE = ROOT / "state"
+REPO = ROOT / "repo"
+for _d in (SCRIPTS, STATE, REPO):
+    _d.mkdir()
+
+
+def write_script(name: str, text: str) -> Path:
+    p = SCRIPTS / name
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def spec_of(fid: str, kind: str, mode: str, target: str, after: int = 0) -> str:
+    """用 `dump_spec` 造规格 —— 补丁读的就是它钉死的那个形状。"""
+    return dump_spec([FaultSpec(id=fid, kind=kind, mode=mode,
+                                target=target, after=after)])
+
+
+def run_node(script: Path, *, spec: str | None, log: Path | None,
+             args: tuple[str, ...] = (), timeout: float = 20.0
+             ) -> tuple[subprocess.CompletedProcess, float]:
+    env = dict(os.environ)
+    env.pop("NODE_OPTIONS", None)
+    env["NODE_OPTIONS"] = f'--require "{node_patch_path()}"'
+    if spec is None:
+        env.pop(ENV_SPEC, None)
+    else:
+        env[ENV_SPEC] = spec
+    if log is None:
+        env.pop(ENV_LOG, None)
+    else:
+        env[ENV_LOG] = str(log)
+    # 机器上全局装的驱动不该混进「目标仓库没有 pg」这条用例。
+    env["NODE_PATH"] = ""
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(["node", str(script), *args], capture_output=True,
+                              text=True, encoding="utf-8", env=env,
+                              cwd=str(REPO), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # 宿主挂住（补丁没拦住、请求真的挂着）也要走断言失败，不许把异常抛出去。
+        proc = subprocess.CompletedProcess(args=["node"], returncode=-1, stdout="",
+                                           stderr=f"TIMEOUT after {timeout}s")
+    return proc, time.monotonic() - started
+
+
+class _Ok(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 —— BaseHTTPRequestHandler 的约定
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def start_server() -> tuple[HTTPServer, str]:
+    srv = HTTPServer(("127.0.0.1", 0), _Ok)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/"
+
+
+def free_port() -> int:
+    """一个当前没人监听的端口（备用）。"""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+SCRIPT_FETCH = """
+const url = process.argv[2];
+(async () => {
+  try {
+    const res = await fetch(url);
+    console.log('STATUS:' + res.status);
+  } catch (e) {
+    console.log('ERR:' + ((e && e.name) || 'Error'));
+    process.exitCode = 7;
+  }
+})();
+"""
+
+SCRIPT_FETCH_TIMEOUT = """
+const url = process.argv[2];
+(async () => {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
+    console.log('STATUS:' + res.status);
+  } catch (e) {
+    console.log('ERR:' + ((e && e.name) || 'Error'));
+    process.exitCode = 3;
+  }
+})();
+"""
+
+SCRIPT_HTTP_REQUEST = """
+const http = require('http');
+const req = http.request(process.argv[2], (res) => {
+  console.log('STATUS:' + res.statusCode);
+  res.resume();
+  res.on('end', () => console.log('END'));
+});
+req.on('error', (e) => { console.log('ERR:' + (e.code || e.message)); process.exitCode = 4; });
+req.end();
+"""
+
+SCRIPT_NET_CONNECT = """
+const net = require('net');
+const s = net.connect(Number(process.argv[2]), '127.0.0.1');
+s.on('error', (e) => { console.log('ERR:' + (e.code || e.message)); process.exitCode = 5; });
+s.on('connect', () => { console.log('CONNECTED'); });
+"""
+
+SCRIPT_WRITE = """
+const fs = require('fs');
+for (const p of process.argv.slice(2)) {
+  try {
+    fs.writeFileSync(p, 'x');
+    console.log('WROTE:' + require('path').basename(p));
+  } catch (e) {
+    console.log('ERR:' + (e.code || e.message));
+    process.exitCode = 6;
+  }
+}
+"""
+
+SCRIPT_OK = "console.log('OK');\n"
+
+SCRIPT_ASSERT = """
+globalThis.__attest_assert_fault('F1');
+console.log('OK');
+"""
+
+SCRIPT_BASELINE = """
+const url = process.argv[2];
+(async () => {
+  console.log('ASSERT_ENTRY:' + typeof globalThis.__attest_assert_fault);
+  try {
+    const res = await fetch(url);
+    console.log('STATUS:' + res.status);
+  } catch (e) {
+    console.log('ERR:' + ((e && e.name) || 'Error'));
+    process.exitCode = 7;
+  }
+})();
+"""
+
+
+def raw_events(log: Path) -> list[dict]:
+    """直接读原始行 —— parse_log 丢掉的多余键（`by`）在这里看。"""
+    if not log.exists():
+        return []
+    out = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+# ---------------------------------------------------------------- 用例
+
+
+def test_patch_file_exists() -> None:
+    print("\n补丁入口：常量与 node_patch_path()")
+    expect(NODE_PATCH_NAME == "fault_patch_node.js",
+           f"NODE_PATCH_NAME（实际 {NODE_PATCH_NAME}）")
+    p = node_patch_path()
+    expect(p.name == NODE_PATCH_NAME and p.is_file(),
+           f"node_patch_path() 指向真实文件（实际 {p}）")
+    expect(p.parent == HERE, "补丁与 fault_inject.py 同目录")
+
+
+def test_node_patch_http_timeout(url: str) -> None:
+    print("\nhttp timeout：命中 target ⇒ 请求挂住，log 里有一条 injected")
+    log = STATE / "http-timeout.jsonl"
+    script = write_script("fetch-timeout.js", SCRIPT_FETCH_TIMEOUT)
+    proc, elapsed = run_node(script, spec=spec_of("F1", "http", "timeout", "127.0.0.1"),
+                             log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("ERR:" in proc.stdout, f"宿主拿到的是错误而不是响应（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 3, f"以超时错误退出（退出码 {proc.returncode}）")
+    expect(elapsed < 3.0, f"3 秒内退出（实际 {elapsed:.2f}s）")
+    expect(parsed.injected == {"F1"}, f"injected == {{F1}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_http_status_500_via_request(url: str) -> None:
+    print("\nhttp status_500：走 http.request（非 fetch）也要拦住")
+    log = STATE / "http-500.jsonl"
+    script = write_script("http-request.js", SCRIPT_HTTP_REQUEST)
+    proc, _ = run_node(script, spec=spec_of("F2", "http", "status_500", "127.0.0.1"),
+                       log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:500" in proc.stdout, f"拿到 500（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 0, f"宿主没崩（退出码 {proc.returncode}）")
+    expect(parsed.injected == {"F2"}, f"injected == {{F2}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_http_reset(url: str) -> None:
+    print("\nhttp reset：fetch 拿到错误，log 里有一条 injected")
+    log = STATE / "http-reset.jsonl"
+    script = write_script("fetch.js", SCRIPT_FETCH)
+    proc, _ = run_node(script, spec=spec_of("F3", "http", "reset", "127.0.0.1"),
+                       log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("ERR:" in proc.stdout, f"fetch 抛错（{proc.stdout.strip()!r}）")
+    expect(parsed.injected == {"F3"}, f"injected == {{F3}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_does_not_touch_non_matching_target(url: str) -> None:
+    print("\n精确匹配：target 是 billing.internal 时，127.0.0.1 的请求不许被拦")
+    log = STATE / "no-match.jsonl"
+    script = write_script("fetch-nomatch.js", SCRIPT_FETCH)
+    proc, _ = run_node(script, spec=spec_of("F4", "http", "timeout", "billing.internal"),
+                       log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:200" in proc.stdout, f"请求正常拿到 200（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 0, f"宿主正常退出（退出码 {proc.returncode}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_db_connect_refused(server_port: int) -> None:
+    print("\ndb connect_refused：端口命中 ⇒ 不真连，触发 ECONNREFUSED")
+    log = STATE / "db-refused.jsonl"
+    # 端口上有真监听：不拦的话 connect 一定成功 —— 拿到 ECONNREFUSED 才证明是补丁拦的。
+    script = write_script("net-connect.js", SCRIPT_NET_CONNECT)
+    proc, _ = run_node(script, spec=spec_of("F5", "db", "connect_refused", str(server_port)),
+                       log=log, args=(str(server_port),))
+    parsed = parse_log(log)
+    expect("ERR:ECONNREFUSED" in proc.stdout, f"连接被拒（{proc.stdout.strip()!r}）")
+    expect("CONNECTED" not in proc.stdout, "没有真的连上")
+    expect(parsed.injected == {"F5"}, f"injected == {{F5}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_records_unsupported() -> None:
+    print("\nunsupported：规格要 db query_failed 但目标仓库没装 pg ⇒ 必须如实记")
+    log = STATE / "unsupported.jsonl"
+    script = write_script("ok.js", SCRIPT_OK)
+    proc, _ = run_node(script, spec=spec_of("F6", "db", "query_failed", "5432"), log=log)
+    parsed = parse_log(log)
+    reason = parsed.unsupported.get("F6", "")
+    expect(proc.returncode == 0, f"宿主照常跑完（退出码 {proc.returncode}）")
+    expect(bool(reason), f"unsupported[F6] 的 reason 非空（实际 {parsed.unsupported}）")
+    expect("pg" in reason, f"reason 点名缺哪个驱动（实际 {reason!r}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_node_patch_file_write_failed() -> None:
+    print("\nfile write_failed：路径前缀命中 ⇒ 抛 EIO，且文件没被写出来")
+    log = STATE / "file.jsonl"
+    target = str(STATE) + "/"
+    script = write_script("write.js", SCRIPT_WRITE)
+    victim = STATE / "victim.txt"
+    proc, _ = run_node(script, spec=spec_of("F7", "file", "write_failed", target),
+                       log=log, args=(str(victim),))
+    parsed = parse_log(log)
+    expect("ERR:EIO" in proc.stdout, f"写失败带 EIO（{proc.stdout.strip()!r}）")
+    expect(not victim.exists(), "目标文件没被写出来")
+    # 日志就在 target 前缀下：补丁写自己的观测日志不能被自己的故障拦掉。
+    expect(parsed.injected == {"F7"}, f"injected == {{F7}}（实际 {parsed.injected}）")
+    expect(not parsed.errors, f"补丁自己没报错（实际 {parsed.errors}）")
+
+
+def test_node_patch_after_semantics() -> None:
+    print("\nafter=1：第一次放行，第二次起注入")
+    log = STATE / "after.jsonl"
+    target = str(STATE) + "/"
+    script = write_script("write-after.js", SCRIPT_WRITE)
+    first, second = STATE / "after-1.txt", STATE / "after-2.txt"
+    proc, _ = run_node(script, spec=spec_of("F8", "file", "write_failed", target, after=1),
+                       log=log, args=(str(first), str(second)))
+    parsed = parse_log(log)
+    expect(f"WROTE:{first.name}" in proc.stdout, f"第一次写成功（{proc.stdout.strip()!r}）")
+    expect("ERR:EIO" in proc.stdout, "第二次写失败")
+    expect(first.exists(), "第一次的文件在")
+    expect(not second.exists(), "第二次的文件不在")
+    expect(parsed.injected == {"F8"}, f"injected == {{F8}}（实际 {parsed.injected}）")
+
+
+def test_node_patch_fail_safe_on_bad_spec(url: str) -> None:
+    print("\nfail-safe：规格是坏 JSON ⇒ 宿主照常跑完，log 里有一条 error")
+    log = STATE / "bad-spec.jsonl"
+    script = write_script("fetch-badspec.js", SCRIPT_FETCH)
+    proc, _ = run_node(script, spec="{not json", log=log, args=(url,))
+    parsed = parse_log(log)
+    expect("STATUS:200" in proc.stdout, f"宿主请求照常成功（{proc.stdout.strip()!r}）")
+    expect(proc.returncode == 0, f"宿主没崩（退出码 {proc.returncode}）")
+    expect(bool(parsed.errors.get("")), f"有一条 error 事件（实际 {parsed.errors}）")
+    expect(parsed.injected == set(), f"没有 injected（实际 {parsed.injected}）")
+
+
+def test_node_patch_baseline_is_silent(url: str) -> None:
+    print("\n基线跑：没有规格 ⇒ 补丁是完全静默的 no-op")
+    log = STATE / "baseline.jsonl"
+    script = write_script("baseline.js", SCRIPT_BASELINE)
+    proc, _ = run_node(script, spec=None, log=log, args=(url,))
+    expect("STATUS:200" in proc.stdout, f"请求正常（{proc.stdout.strip()!r}）")
+    expect("ASSERT_ENTRY:function" in proc.stdout, "断言入口照样挂着")
+    expect(proc.returncode == 0, f"宿主正常退出（退出码 {proc.returncode}）")
+    expect(not log.exists(), "没有规格就不该写日志")
+
+    print("\n有规格但没有日志路径：不注入（无从观测），且宿主不崩")
+    proc2, _ = run_node(script, spec=spec_of("F9", "http", "timeout", "127.0.0.1"),
+                        log=None, args=(url,))
+    expect("STATUS:200" in proc2.stdout, f"请求正常（{proc2.stdout.strip()!r}）")
+    expect(proc2.returncode == 0, f"宿主正常退出（退出码 {proc2.returncode}）")
+    expect("ATTEST_FAULT_LOG" in proc2.stderr, "stderr 说明为什么不注入")
+
+
+def test_node_patch_asserted_entry() -> None:
+    print("\nasserted 入口：写一条 asserted 事件，by 指向调用方文件")
+    log = STATE / "asserted.jsonl"
+    script = write_script("assert.js", SCRIPT_ASSERT)
+    proc, _ = run_node(script, spec=spec_of("F1", "http", "timeout", "billing.internal"),
+                       log=log)
+    parsed = parse_log(log)
+    expect("OK" in proc.stdout, f"宿主照常跑完（{proc.stdout.strip()!r}）")
+    expect(parsed.asserted == {"F1"}, f"asserted == {{F1}}（实际 {parsed.asserted}）")
+    by = [ev.get("by") for ev in raw_events(log) if ev.get("event") == "asserted"]
+    expect(len(by) == 1 and isinstance(by[0], str) and Path(by[0]).name == script.name
+           and by[0] != str(node_patch_path()),
+           f"by 是第一个非补丁文件（实际 {by!r}）")
+
+
+def test_patch_does_not_write_target_repo() -> None:
+    print("\n补丁不写目标仓库：模拟的目标仓库目录跑完还是空的")
+    expect(sorted(p.name for p in REPO.iterdir()) == [],
+           f"目标仓库目录没有新增文件（实际 {sorted(p.name for p in REPO.iterdir())}）")
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+    srv, url = start_server()
+    try:
+        test_patch_file_exists()
+        test_node_patch_http_timeout(url)
+        test_node_patch_http_status_500_via_request(url)
+        test_node_patch_http_reset(url)
+        test_node_patch_does_not_touch_non_matching_target(url)
+        test_node_patch_db_connect_refused(int(srv.server_address[1]))
+        test_node_patch_records_unsupported()
+        test_node_patch_file_write_failed()
+        test_node_patch_after_semantics()
+        test_node_patch_fail_safe_on_bad_spec(url)
+        test_node_patch_baseline_is_silent(url)
+        test_node_patch_asserted_entry()
+        test_patch_does_not_write_target_repo()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        for d in TMPDIRS:
+            shutil.rmtree(d, ignore_errors=True)
+    print()
+    if FAILURES:
+        print(f"{len(FAILURES)} 项失败:")
+        for f in FAILURES:
+            print(f"  - {f}")
+        return 1
+    print("全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

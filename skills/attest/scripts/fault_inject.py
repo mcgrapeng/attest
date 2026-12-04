@@ -43,6 +43,9 @@ MODES: dict[str, tuple[str, ...]] = {
 #: 事件类型全集 —— 其他类型一律忽略
 EVENTS: tuple[str, ...] = ("injected", "asserted", "unsupported", "error")
 
+#: Node 注入补丁的文件名（与本模块同目录）
+NODE_PATCH_NAME = "fault_patch_node.js"
+
 #: http 的 target 形态：字母、数字、点、连字符
 _HOST_RE = re.compile(r"[A-Za-z0-9.-]+")
 #: db 的 target 形态：纯 ASCII 数字
@@ -72,6 +75,14 @@ class FaultLog:
     asserted: set[str] = field(default_factory=set)
     unsupported: dict[str, str] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+
+
+def node_patch_path() -> Path:
+    """Node 注入补丁文件的绝对路径。
+
+    调用方拿它拼 `NODE_OPTIONS=--require <path>` 挂进目标仓库的测试进程。
+    """
+    return Path(__file__).resolve().parent / NODE_PATCH_NAME
 
 
 def validate_target(kind: str, target: str) -> str | None:

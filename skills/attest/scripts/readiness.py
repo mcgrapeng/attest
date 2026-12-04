@@ -26,8 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from req_plan import (  # noqa: E402
     NOT_JUDGED_ITEMS,
     PLAN_FORMAT_V2,
+    FaultRow,
     Plan,
     _RESIDUAL_COLUMN_RE,
+    _fault_section_lines,
     _vague_waiver,
     _waiver_for,
     case_matches,
@@ -44,6 +46,7 @@ from req_plan import (  # noqa: E402
 )
 from decision_points import HIGH_RISK_KINDS, dp_key, normalize_dp_id  # noqa: E402
 import discriminate  # noqa: E402
+from error_blocks import extract_error_blocks  # noqa: E402
 import fault_inject  # noqa: E402
 import module_names  # noqa: E402
 from module_names import module_tokens  # noqa: E402
@@ -1481,6 +1484,348 @@ def run_fault_lane(m: Module, root: Path, specs: list[fault_inject.FaultSpec],
                             if tables else None),
             ))
     return FaultLaneResult(baseline_green, baseline_detail, runs)
+
+
+# ---------------------------------------------------------------- 健壮性判据（规格 §5）
+
+#: 这两条静态判据的证据**不截断** —— 它们可能列几十个块，截到 6 条等于把缺口藏起来。
+UNTRUNCATED_EVIDENCE_KEYS = frozenset({
+    "error_paths_unexercised", "error_handling_unobservable"})
+
+#: 报告必须标注的注入方式（规格 §8.3）：进程内拦截注入的是**假故障**，与真实断网不等价。
+INJECTION_METHOD_NOTE = "进程内拦截（假故障，与真实断网/停容器不等价）"
+
+#: 块里出现这些词 ⇒ 按「处理写入 / 状态变更 / 鉴权判定」的高危档排前面（规格 §5.1）。
+#: 关键词识别，不是语义判定 —— 报告里只作排序与计数线索。词尾要词边界（`statement`
+#: 不算 `state`），词首不要求（`_rollback` 这种私有命名也要认）。
+_HIGH_RISK_BLOCK_RE = re.compile(
+    r"(insert|update|delete|upsert|write|save|commit|rollback|"
+    r"status|state|transition|token|auth|permission|credential|"
+    r"grant|revoke|login|session)\b", re.I)
+
+
+def _cov_path_match(key: str, rel: str) -> bool:
+    """覆盖率表的键与源码相对路径是不是同一个文件（整段后缀对齐）。
+
+    node 的覆盖率表给的是**文件名**（`calc.ts`），pytest-cov 给的是相对路径
+    （`src/pkg/mod.py`）—— 两边都要能对上。
+    """
+    if key == rel:
+        return True
+    return rel.endswith("/" + key) or key.endswith("/" + rel)
+
+
+def _uncovered_of(cov: dict, rel: str) -> set[int] | None:
+    """该文件的未覆盖行；**拿不到就是 None**（不得当成「没有未覆盖行」）。"""
+    hits = [v for k, v in cov.items()
+            if k != "__all__" and _cov_path_match(k, rel)]
+    if len(hits) != 1 or "uncovered" not in hits[0]:
+        return None
+    return set(hits[0]["uncovered"])
+
+
+def _block_text(root: Path, b) -> str:
+    try:
+        lines = (root / b.file).read_text(encoding="utf-8",
+                                          errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[max(0, b.start_line - 1):b.end_line])
+
+
+def check_error_blocks(m: Module, root: Path,
+                       cov: dict | None = None,
+                       itest_cov: dict | None = None,
+                       *, prefer: str = "auto") -> tuple[Check, Check]:
+    """5.1 + 5.2 两条静态判据 —— 一次抽取，两条结论。
+
+    两条的 `status` 只可能是 `warn` 或 `untested`，**永不 fail**：现有返回 fail 的
+    静态判据都是「两边对不上」的契约违反；「错误路径没被测到」是覆盖缺口，判 fail
+    会让几乎所有仓库立刻红灯（规格 §5.1）。
+    """
+    k1, t1 = "error_paths_unexercised", "错误路径从未被测试触达"
+    k2, t2 = "error_handling_unobservable", "错误处理缺可观测性"
+    an = extract_error_blocks(root, module_source_files(m.root, [m.path]),
+                              prefer=prefer)
+    if an.level != "L3":
+        why = (f"推导等级 {an.level}（{an.note}）—— 块范围不可信，"
+               f"判未实测、不报位置（缺能力绝不静默报绿）")
+        return (Check(k1, t1, "untested", why, evidence_kind="untested"),
+                Check(k2, t2, "untested", why, evidence_kind="untested"))
+    if not an.blocks:
+        why = f"源码里没有识别出错误处理块（{an.note}）⇒ 没有可判的对象"
+        return (Check(k1, t1, "untested", why, evidence_kind="untested"),
+                Check(k2, t2, "untested", why, evidence_kind="untested"))
+
+    merged = _merge_lane_coverage(cov or {}, itest_cov)
+    unexercised: list = []
+    no_data: list = []
+    for b in an.blocks:
+        unc = _uncovered_of(merged, b.file)
+        if unc is None:
+            no_data.append(b)
+            continue
+        if set(range(b.start_line, b.end_line + 1)) <= unc:
+            unexercised.append(b)
+    high_risk = [b for b in unexercised
+                 if _HIGH_RISK_BLOCK_RE.search(_block_text(root, b))]
+    unexercised.sort(key=lambda b: (b not in high_risk, b.file, b.start_line))
+    ev1 = [f"{b.file}:{b.start_line}-{b.end_line} {b.kind} {b.detail}"
+           for b in unexercised]
+
+    if no_data:
+        c1 = Check(k1, t1, "untested",
+                   f"{len(no_data)}/{len(an.blocks)} 个错误处理块所在文件拿不到行级"
+                   f"未覆盖数据（覆盖率记录里没有 `uncovered` 键）⇒ 判不了，"
+                   f"不得当成「都触达了」；另 {len(unexercised)} 个块确定从未被触达",
+                   ev1,
+                   "给这些文件补行级覆盖率（node --experimental-test-coverage / "
+                   "pytest-cov）后重跑",
+                   evidence_kind="untested")
+    elif unexercised:
+        c1 = Check(k1, t1, "warn",
+                   f"{len(unexercised)}/{len(an.blocks)} 个错误处理块从未被任何测试触达"
+                   f"（行级覆盖率实测；其中 {len(high_risk)} 个涉及写入/状态变更/鉴权，"
+                   f"已排在前面）",
+                   ev1,
+                   "写一个能触发该路径的用例，或在计划里声明豁免",
+                   evidence_kind="static")
+    else:
+        c1 = Check(k1, t1, "warn",
+                   f"{len(an.blocks)} 个错误处理块都被测试触达"
+                   f"（静态信号，不单独支撑「通过」）",
+                   evidence_kind="static")
+
+    unobservable = [b for b in an.blocks if not b.observable]
+    unobs_unex = [b for b in unobservable if b in unexercised]
+    if unobservable:
+        c2 = Check(k2, t2, "warn",
+                   f"{len(unobservable)}/{len(an.blocks)} 个错误处理块没有可观测性"
+                   f"（块里没有 log/warn/error/report/emit/track/metric/span 调用）；"
+                   f"其中 {len(unobs_unex)} 个从未被测试触达"
+                   f"（只统计拿得到行级覆盖率的块）",
+                   [f"{b.file}:{b.start_line}-{b.end_line} {b.kind} {b.detail}"
+                    for b in unobservable],
+                   "补日志或错误上报，或在计划里声明豁免",
+                   evidence_kind="static")
+    else:
+        c2 = Check(k2, t2, "warn",
+                   f"{len(an.blocks)} 个错误处理块都有可观测性"
+                   f"（静态信号，不单独支撑「通过」）",
+                   evidence_kind="static")
+    return c1, c2
+
+
+def _fault_run_verdict(run: FaultRun) -> str:
+    """一个故障点的归因（规格 §5.3 的判定表）—— 返回 `tolerated`/`blocking`/`unsupported`。
+
+    **归因只按「基线绿 + 注入后红」判，不看失败文本**：`FaultRun.detail` 里的
+    `ECONNREFUSED` 之类只作辅助信息。
+    """
+    if run.error_message:
+        return "blocking"           # 补丁自身出错（规格 §6.2）
+    if run.injected:
+        return "tolerated" if run.green else "blocking"
+    if run.unsupported_reason:
+        return "unsupported"        # 该依赖不被拦截 —— 工具能力边界
+    # 规格有、却既无 injected 也无 unsupported 也无 error ⇒ 阻塞项：
+    # 工具坏了或测试没走到那个依赖（规格 §8.2 的关键区分）。
+    return "blocking"
+
+
+def _fault_not_measured(key: str, title: str, why: str) -> Check:
+    return Check(key, title, "untested", why, evidence_kind="untested")
+
+
+def check_fault_tolerated(lane: FaultLaneResult | None, *,
+                          section: bool) -> Check:
+    """5.3 依赖故障可容忍 —— 实测，按基线归因。"""
+    key, title = "fault_tolerated", "依赖故障可容忍"
+    if not section:
+        return _fault_not_measured(key, title,
+                                   "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点")
+    if lane is None:
+        return _fault_not_measured(
+            key, title,
+            "没跑聚合故障车道（--fault-lane 才跑：基线一遍 + 每个故障点各一遍全量测试）")
+    if lane.setup_error:
+        # R29：计划诊断闸门在基线**之前** —— 有报红的计划不跑基线，于是
+        # `baseline_green` 恒为 False、`baseline_detail` 为空串。必须先看
+        # `setup_error`，否则会把「没跑」误读成「基线红」而报出一条站不住的阻塞项。
+        return _fault_not_measured(
+            key, title,
+            f"故障车道没跑起来（{lane.setup_error}）⇒ 没有可归因的结果")
+    if not lane.baseline_green:
+        return _fault_not_measured(
+            key, title,
+            f"基线（无注入）已红 ⇒ 注入后的结果无法归因到故障点"
+            f"（{lane.baseline_detail}）；「测试全绿」那条已另行阻塞")
+    if not lane.runs:
+        return _fault_not_measured(key, title, "故障车道没有产出任何故障点结果")
+
+    verdicts = {r.fault_id: _fault_run_verdict(r) for r in lane.runs}
+    blocking = [r for r in lane.runs if verdicts[r.fault_id] == "blocking"]
+    tolerated = [r for r in lane.runs if verdicts[r.fault_id] == "tolerated"]
+    unsupported = [r for r in lane.runs if verdicts[r.fault_id] == "unsupported"]
+    # 阻塞的排前面，其余照样列出 —— 报红时别把被容忍的故障点藏起来。
+    ev = [f"{r.fault_id}：{r.detail}" for r in blocking] + \
+         [f"{r.fault_id}：{r.detail}" for r in lane.runs if r not in blocking]
+    if blocking:
+        return Check(key, title, "fail",
+                     f"{len(blocking)}/{len(lane.runs)} 个故障点不可容忍或没注入成功"
+                     f"（归因按「基线绿 + 注入后红」判，不看失败文本）",
+                     ev,
+                     "注入后变红的：修代码让降级行为符合计划声明；"
+                     "没注入成功的：修规格的 target 或注入器配置",
+                     evidence_kind="executed")
+    if tolerated:
+        extra = (f"；另有 {len(unsupported)} 个故障点该依赖不被拦截（未实测）"
+                 if unsupported else "")
+        return Check(key, title, "pass",
+                     f"{len(tolerated)}/{len(lane.runs)} 个故障点注入后测试仍绿{extra}",
+                     ev, evidence_kind="executed")
+    return Check(key, title, "untested",
+                 f"{len(unsupported)} 个故障点该依赖不被拦截"
+                 f"（补丁如实记了 unsupported —— 工具能力边界，不是产品缺陷）",
+                 ev, evidence_kind="untested")
+
+
+def check_fault_asserted(lane: FaultLaneResult | None,
+                         rows: list[FaultRow], *, section: bool) -> Check:
+    """5.4 故障行为有断言 —— 实测，只对计划里声明「需要断言」的故障点生效。"""
+    key, title = "fault_asserted", "故障行为有断言"
+    if not section:
+        return _fault_not_measured(key, title,
+                                   "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点")
+    if lane is None:
+        return _fault_not_measured(
+            key, title,
+            "没跑聚合故障车道（--fault-lane 才跑：基线一遍 + 每个故障点各一遍全量测试）")
+    if lane.setup_error:
+        return _fault_not_measured(
+            key, title, f"故障车道没跑起来（{lane.setup_error}）⇒ 没有可判的结果")
+    if not lane.baseline_green:
+        return _fault_not_measured(
+            key, title, f"基线（无注入）已红（{lane.baseline_detail}）⇒ 断言无从判")
+    need = {r.id for r in rows if r.need_assert}
+    runs = [r for r in lane.runs if r.fault_id in need]
+    if not runs:
+        return _fault_not_measured(
+            key, title, "计划里没有故障点声明「需要断言」⇒ 本判据对它们不生效")
+    injected = [r for r in runs if r.injected]
+    if not injected:
+        return _fault_not_measured(
+            key, title,
+            f"声明了需要断言的 {len(runs)} 个故障点都没注入成功"
+            f"（见「依赖故障可容忍」）")
+    missing = [r for r in injected if r.green and not r.asserted]
+    if missing:
+        return Check(key, title, "warn",
+                     f"{len(missing)}/{len(injected)} 个被容忍的故障点没有断言标记"
+                     f"（没崩但也没被验证）",
+                     [f"{r.fault_id}：{r.detail}" for r in missing],
+                     "在用例里加断言入口调用：Node 用 "
+                     "globalThis.__attest_assert_fault('F1')，"
+                     "Python 用 builtins.__attest_assert_fault('F1')",
+                     evidence_kind="executed")
+    asserted = [r for r in injected if r.asserted]
+    if asserted:
+        return Check(key, title, "pass",
+                     f"{len(asserted)}/{len(injected)} 个注入成功的故障点有断言标记",
+                     evidence_kind="executed")
+    return _fault_not_measured(
+        key, title,
+        f"{len(injected)} 个注入成功的故障点注入后测试变红（断言无从判；"
+        f"「依赖故障可容忍」已另行阻塞）")
+
+
+def check_no_half_state(lane: FaultLaneResult | None, rows: list[FaultRow], *,
+                        section: bool,
+                        db_env_var: str = "DATABASE_URL") -> Check:
+    """5.5 故障后无半成品状态 —— 实测，只查计划声明的那张表。
+
+    库连接取**测试车道自己的**环境变量 `db_env_var`（`--database-url` 是给 psql 查
+    schema 用的，可能是另一个库；查错库等于查了个空表）。
+    """
+    key, title = "no_half_state", "故障后无半成品状态"
+    if not section:
+        return _fault_not_measured(key, title,
+                                   "计划里没有「故障策略」节 ⇒ 没有声明要注入的故障点")
+    declared = [r for r in rows if r.table and r.residual]
+    if not declared:
+        return _fault_not_measured(
+            key, title,
+            "计划里没有故障点声明「检查状态表 + 残留判定」⇒ 本判据不适用"
+            "（非数据库类故障不适用）")
+    if lane is None:
+        return _fault_not_measured(
+            key, title,
+            "没跑聚合故障车道（--fault-lane 才跑：基线一遍 + 每个故障点各一遍全量测试）")
+    if lane.setup_error:
+        return _fault_not_measured(
+            key, title, f"故障车道没跑起来（{lane.setup_error}）⇒ 没有可判的结果")
+    if not lane.baseline_green:
+        return _fault_not_measured(
+            key, title, f"基线（无注入）已红（{lane.baseline_detail}）⇒ 无从判残留")
+
+    db_note = f"查的是测试车道环境变量 {db_env_var} 指向的库"
+    bad: list[str] = []
+    ok: list[str] = []
+    unknown: list[str] = []
+    for row in declared:
+        run = next((r for r in lane.runs if r.fault_id == row.id), None)
+        if run is None or not run.injected:
+            unknown.append(f"{row.id}：故障没注入成功 ⇒ 没有「故障后」状态可查")
+            continue
+        before, after = run.rows_before, run.rows_after
+        if (before is None or after is None
+                or row.table not in before or row.table not in after):
+            unknown.append(f"{row.id}：表 {row.table} 的行数查不到（{db_note}；"
+                           f"没连上库、没装 psql 或表不存在）")
+            continue
+        b, a = before[row.table], after[row.table]
+        if row.residual.strip().lower() == "count":
+            good = a <= b
+            why = f"{row.table} 行数 {b} → {a}" + ("" if good else "（增加了）")
+        else:
+            good = a == 0
+            why = (f"{row.table} 命中残留判定 {row.residual!r} 的行数 {a}"
+                   + ("" if good else "（故障后出现了中间态）"))
+        (ok if good else bad).append(f"{row.id}：{why}")
+    if bad:
+        return Check(key, title, "fail",
+                     f"{len(bad)}/{len(declared)} 个故障点留下了半成品状态（{db_note}）",
+                     bad + unknown, "修事务边界或加幂等",
+                     evidence_kind="executed")
+    if ok and not unknown:
+        return Check(key, title, "pass",
+                     f"{len(ok)} 个故障点按声明的残留判定都没留下半成品状态"
+                     f"（{db_note}）", ok, evidence_kind="executed")
+    return Check(key, title, "untested",
+                 f"{len(unknown)}/{len(declared)} 个故障点判不了（{db_note}）",
+                 unknown + ok, evidence_kind="untested")
+
+
+def _fault_report_section(lane: FaultLaneResult | None) -> None:
+    """「故障注入」子块 —— 逐个故障点一行（规格 §8.1 / §8.3）。
+
+    每行都标注入方式：进程内拦截注入的是假故障，读者要能自己判断证据强度。
+    子块标题写明「一次只注入一个」—— 多点同时注入的因果无法区分。
+    """
+    if lane is None or not lane.runs:
+        return
+    print("── 故障注入（一次只注入一个故障点） " + "─" * 14)
+    print(f"  基线（无注入）：{lane.baseline_detail}")
+    for r in lane.runs:
+        print(f"  · {r.fault_id} — 注入：{'生效' if r.injected else '未生效'}"
+              f"｜测试：{'仍绿' if r.green else '变红'}"
+              f"｜断言标记：{'有' if r.asserted else '无'}"
+              f"｜注入方式：{INJECTION_METHOD_NOTE}")
+        if r.unsupported_reason:
+            print(f"      unsupported：{r.unsupported_reason}")
+        if r.error_message:
+            print(f"      补丁 error：{r.error_message}")
+    print()
 
 
 # ---------------------------------------------------------------- 实测：PG 表结构
@@ -2955,6 +3300,10 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
             "branch": (cb / nb * 100) if nb else float(summ.get("percent_covered") or 0),
             "func": float(summ.get("percent_covered") or 0),
             "_uncovered": missing,
+            # R12：这条 Python 车道自己构造记录、**不经过** `_merge_coverage` ⇒
+            # 「错误路径从未被测试触达」那条判据要的 `uncovered` 必须在这里给。
+            # 缺这个键会被判未实测（缺键 ≠ 没有未覆盖行），所以不能省。
+            "uncovered": set(missing),
         }
     note = (f"pytest-cov 实跑（{pkg.name}，{len(tests) or 0} 个测试目录）；"
             f"coverage.py 的合并是确定的 ⇒ 一次就够")
@@ -2998,6 +3347,37 @@ def python_exports(m: Module) -> dict[str, str]:
                     continue                      # 纯数据形状，不是逻辑
             out.setdefault(name, str(p.relative_to(m.root)))
     return out
+
+
+def _merge_lane_coverage(cov: dict[str, dict],
+                         itest_cov: dict[str, dict] | None = None
+                         ) -> dict[str, dict]:
+    """单元车道与真后端 itest 车道的覆盖率逐文件并起来（`__all__` 不进）。
+
+    逐文件取大（并集语义）。**未覆盖行取交集**（并集语义的补集）——
+    「错误路径从未被测试触达」那条判据要读它；任一侧没有 `uncovered` 键时结果
+    也**不带**这个键（缺键 ≠ 没有未覆盖行，那会让整类仓库静默假绿）。
+    """
+    itest_cov = itest_cov or {}
+    merged: dict[str, dict] = {}
+    for k, v in cov.items():
+        if k == "__all__":
+            continue
+        merged[k] = dict(v)
+    for k, v in itest_cov.items():
+        if k == "__all__":
+            continue
+        cur = merged.get(k)
+        if cur is None:
+            merged[k] = dict(v)
+            continue
+        rec = {"line": max(cur["line"], v["line"]),
+               "branch": max(cur["branch"], v["branch"]),
+               "func": max(cur["func"], v["func"])}
+        if "uncovered" in cur and "uncovered" in v:
+            rec["uncovered"] = set(cur["uncovered"]) & set(v["uncovered"])
+        merged[k] = rec
+    return merged
 
 
 def check_coverage(m: Module, cov: dict, raw_note: str,
@@ -3081,21 +3461,7 @@ def check_coverage(m: Module, cov: dict, raw_note: str,
         return Check("coverage", "核心逻辑测试到位", "pass",
                      f"平均行覆盖 {avg:.0f}%（pytest-cov 实跑，门槛 {thr_note}）", ev,
                      evidence_kind="executed")
-    merged: dict[str, dict] = {}
-    for k, v in cov.items():
-        if k == "__all__":
-            continue
-        merged[k] = dict(v)
-    for k, v in itest_cov.items():
-        if k == "__all__":
-            continue
-        cur = merged.get(k)
-        if cur is None:
-            merged[k] = dict(v)
-        else:
-            merged[k] = {"line": max(cur["line"], v["line"]),
-                         "branch": max(cur["branch"], v["branch"]),
-                         "func": max(cur["func"], v["func"])}
+    merged: dict[str, dict] = _merge_lane_coverage(cov, itest_cov)
     itest_lane_note = ""
     if itest_notes:
         itest_lane_note = ("（真后端车道已并入：" + "；".join(itest_notes) + "）")
@@ -4580,6 +4946,24 @@ def _tests_ran(m: Module, gate_scripts, raw: str, cov: dict,
     return not any(b in raw for b in blockers)
 
 
+def _print_section(title: str, items: list[Check]) -> None:
+    """报告里的一个分节 —— 每条判据一行结论 + 证据 + 修法。"""
+    if not items:
+        return
+    print(f"── {title} " + "─" * max(4, 46 - len(title)))
+    for c in items:
+        print(f"  {c.mark} {c.title} — {c.detail}")
+        # 两条静态判据的证据不截断 —— 它们列的是错误处理块的位置，
+        # 截到 6 条等于把缺口藏起来。
+        ev = (c.evidence if c.key in UNTRUNCATED_EVIDENCE_KEYS
+              else c.evidence[:6])
+        for e in ev:
+            print(f"      · {e}")
+        if c.status in ("fail", "warn") and c.fix:
+            print(f"      → {c.fix}")
+    print()
+
+
 def run_readiness(args) -> int:
     root = Path(args.repo).resolve()
     m = discover_module(root, args.module, getattr(args, "test_dir", None))
@@ -4661,6 +5045,9 @@ def run_readiness(args) -> int:
 
     tests_found = bool(m.tests or m.itests)
     tests_ran = _tests_ran(m, gate_scripts, raw, cov, failed, itest_notes)
+    # 计划只解析一次：判定点引擎与故障策略节共用同一份（`check_requirement` 走的是
+    # 路径，不受影响）。
+    dpe_plan, _dpe_err = _dpe_plan(m, args.plan)
     checks = [
         check_tests_green(failed, setup_errors, tests_found=tests_found,
                           tests_ran=tests_ran),
@@ -4697,7 +5084,6 @@ def run_readiness(args) -> int:
     # ---- 判定点引擎（规格 §7）：机器推导 ↔ 人工计划 双向对齐 ----
     # 没计划就不推导：三条判据全是「计划相对」的，没计划时判据一律 skipped，
     # 推导只会白扫一遍模块（还会拖慢每次调用）。
-    dpe_plan, _dpe_err = _dpe_plan(m, args.plan)
     dpe_analysis = None
     if dpe_plan is not None:
         dpe_analysis = derive_plan_analysis(
@@ -4720,6 +5106,30 @@ def run_readiness(args) -> int:
     dpe_acc = _dpe_accounting(dpe_analysis, dpe_plan)
     dpe_align = _dpe_alignment(dpe_analysis, dpe_plan)
     dpe_disc = _dpe_discriminating(dpsp, dpe_plan)
+
+    # ---- 健壮性（规格 §5）：两条静态判据 + 三条实测判据 ----
+    # 故障车道很贵（基线一遍 + 每个故障点各一遍全量测试）⇒ 显式 opt-in，
+    # 与 `--mutation-check` / `--repeat` / `--include-itest` 同一条口径。
+    fault_section = (dpe_plan is not None
+                     and _fault_section_lines(dpe_plan) is not None)
+    fault_rows = parse_fault_rows(dpe_plan) if dpe_plan is not None else []
+    fault_lane: FaultLaneResult | None = None
+    if getattr(args, "fault_lane", False) and fault_section:
+        fault_lane = run_fault_lane(
+            m, root, [], plan=dpe_plan,
+            tables={r.table: r.residual for r in fault_rows
+                    if r.table and r.residual} or None)
+    checks.extend([
+        *check_error_blocks(m, root, cov, itest_cov,
+                            prefer=getattr(args, "analysis_backend", "auto")),
+        check_fault_tolerated(fault_lane, section=fault_section),
+        check_fault_asserted(fault_lane, fault_rows, section=fault_section),
+        check_no_half_state(fault_lane, fault_rows, section=fault_section),
+    ])
+    fault_runs = fault_lane.runs if fault_lane is not None else []
+    n_fault_points = sum(1 for r in fault_runs if r.injected)
+    n_fault_unasserted = sum(1 for r in fault_runs
+                             if r.injected and r.green and not r.asserted)
 
     # ---- 结论：证据分层 + 三档，不用"达到交付条件"这种裁决措辞 ----
     # 为什么不是裁决：工具掌握的是"11 条机械判据的实测状态"，不是"这个模块能不能
@@ -4754,6 +5164,8 @@ def run_readiness(args) -> int:
                 "no_signal": len(no_signal),
                 "measured_pass": len(passed),
                 "static_signals": len(static_signals),
+                "fault_points": n_fault_points,
+                "fault_unasserted": n_fault_unasserted,
                 "not_judged": list(NOT_JUDGED),
                 "exit_rule": "有阻塞项，或关键判据（测试是否绿）没测到 ⇒ 退出码 1",
                 # 英文孪生：英文 README 要能**逐字**引用这条规则（人写的中文改写会漂）。
@@ -4771,25 +5183,14 @@ def run_readiness(args) -> int:
           + (f" / 表 {', '.join(m.tables)}" if m.tables else ""))
     print()
 
-    def _section(title: str, items: list[Check]) -> None:
-        if not items:
-            return
-        print(f"── {title} " + "─" * max(4, 46 - len(title)))
-        for c in items:
-            print(f"  {c.mark} {c.title} — {c.detail}")
-            for e in c.evidence[:6]:
-                print(f"      · {e}")
-            if c.status in ("fail", "warn") and c.fix:
-                print(f"      → {c.fix}")
-        print()
-
     if dpe_plan is not None:
         _dpe_print_section(dpe_acc, dpe_align, dpe_disc)
 
-    _section("已实测", [c for c in checks if c.evidence_kind == "executed"])
-    _section("静态信号（不能单独支撑「通过」）",
-             [c for c in checks if c.evidence_kind == "static"])
-    _section("未实测", [c for c in checks if c.evidence_kind == "untested"])
+    _print_section("已实测", [c for c in checks if c.evidence_kind == "executed"])
+    _fault_report_section(fault_lane)
+    _print_section("静态信号（不能单独支撑「通过」）",
+                   [c for c in checks if c.evidence_kind == "static"])
+    _print_section("未实测", [c for c in checks if c.evidence_kind == "untested"])
 
     selfcheck_failed = False
     if getattr(args, "self_check", False):
@@ -4838,7 +5239,8 @@ def run_readiness(args) -> int:
           f"{len(no_signal)} 项无信号"
           + (f" · {len(passed)} 项实测通过" if passed else "")
           + (f"（另有 {len(static_signals)} 条静态信号）"
-             if static_signals else ""))
+             if static_signals else "")
+          + f" · 故障点 {n_fault_points} · 故障未断言 {n_fault_unasserted}")
     for c in fails:
         print(f"  ✗ {c.title}：{c.detail}")
     for c in key_untested:
@@ -4953,6 +5355,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mutation-check", action="store_true",
                     help="测试强度：把源码改坏，看测试会不会红（变异测试的轻量版）"
                          "—— 要复制工作区并多次跑测试，很贵，默认不跑")
+    ap.add_argument("--fault-lane", action="store_true",
+                    help="跑聚合故障车道：先跑一遍无注入基线，再按计划「故障策略」节"
+                         "逐个故障点各注入一次（很贵：故障点数 + 1 遍全量测试；"
+                         "不跑时三条故障判据判未实测）")
     ap.add_argument("--lenient", action="store_true",
                     help="只提醒不阻塞：三条判定点判据的报红一律降成警告")
     ap.add_argument("--discriminating", choices=("auto", "off", "quick", "full"),

@@ -17,7 +17,7 @@
 | 未实测 | Not measured |
 | 本工具不判定 | Not judged |
 
-20 条判据：
+25 条判据：
 
 | 工具打印的中文名 | 英文 README 写的 |
 | --- | --- |
@@ -41,6 +41,11 @@
 | 计划与机器推导对齐 | the plan matches the machine-derived decision points |
 | 应有判定点覆盖到位 | the decision points are covered |
 | 不变式有判定点 | every invariant reaches a decision point |
+| 错误路径从未被测试触达 | error paths never exercised |
+| 错误处理缺可观测性 | error handling has no observability |
+| 依赖故障可容忍 | dependency failure is tolerated |
+| 故障行为有断言 | fault behaviour is asserted |
+| 故障后无半成品状态 | no half-written state after a fault |
 
 这张表由回归测试对着代码校验：中文名必须等于工具实际打印的判据名，英文名必须等于
 英文 README 表里那一列 —— 改了工具的判据名而不改这里，测试就会红。
@@ -230,7 +235,7 @@ pytest 的 `ERROR`（fixture/环境没就绪，例：连不上 PG）与 `FAILED`
 
 结论是三档：**N 项阻塞 · M 项待人工确认 · K 项无信号**。
 
-**为什么不是「能不能交付」**：工具掌握的是 20 条机械判据的实测状态，不是这个模块的
+**为什么不是「能不能交付」**：工具掌握的是 25 条机械判据的实测状态，不是这个模块的
 交付裁决 —— 中间那层推理（需求对不对、性能、运维）没有写在任何地方。输出证据清单，
 决策留给有职责的人。
 

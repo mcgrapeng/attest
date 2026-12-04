@@ -5,7 +5,7 @@
   </picture>
   <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
   <p><strong>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</strong></p>
-  <p><sub>20 criteria · four kinds of evidence · one command</sub></p>
+  <p><sub>25 criteria · four kinds of evidence · one command</sub></p>
 </div>
 
 <div align="center">
@@ -32,7 +32,7 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 ```
 
 <div align="center">
-  <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 13 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
+  <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 18 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
        width="574">
 </div>
@@ -52,7 +52,7 @@ rather than with a verdict.
 | **Do those tests really exist?** | Every pin in the plan must point at a file in your repository and at a test case that exists in it. A missing file, or a case name that is not there, is red. | `req_plan.py check`; the *requirement is covered* criterion |
 | **Is the suite complete enough?** | Both directions: every high-risk decision point needs an owning invariant or a written exemption, and every invariant needs a decision point that claims it. On top of that it drives your repository's own coverage gate. | the *decision points are covered*, *every invariant reaches a decision point* and *core logic is covered* criteria |
 | **Can those tests actually catch a defect?** | Breaks your source on purpose and runs the pinned test: red means the suite catches that class of defect, green means it does not. A pin also has to kill the defect **at its own location**. | `--mutation-check` and `--discriminating`; the *the tests can find defects*, *the pin has discriminating power* and *assertion oracles are independent* criteria |
-| **Can you run them and cover the requirement?** | Runs your repository's own test lanes and prints, for each of the 20 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
+| **Can you run them and cover the requirement?** | Runs your repository's own test lanes and prints, for each of the 25 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
 
 Two halves of the first question, and only one of them is attest's. The **code**
 side is derived: attest reads your source and finds the decision points in it. The
@@ -297,15 +297,15 @@ the same run in English:
 | **Static signal** | Criteria read out of the source; they can never carry a pass on their own |
 | **Not measured** | Criteria it could not measure, each with the missing precondition named |
 | **Not judged** | The eight things this tool refuses to judge, by design |
-| Verdict | `0 blocking · 1 awaiting human review · 13 with no signal · 1 measured pass (plus 6 static signals)` |
+| Verdict | `0 blocking · 1 awaiting human review · 18 with no signal · 1 measured pass (plus 6 static signals)` |
 
-Look at the verdict line: **13 items with no signal**, not "13 passed". A criterion
+Look at the verdict line: **18 items with no signal**, not "18 passed". A criterion
 that was not measured is reported as *not measured*. The rule behind that line is
 not this run's verdict: **A blocking item, or a key criterion that could not
 be measured at all** is what makes attest exit `1`. This run had neither, so it
 ended with exit code `0`. The counters in that line overlap: the item awaiting
 human review is also one of the static signals, so they do not add up to the
-number of criteria. Without that overlap it is 1 measured pass + 13 with no
+number of criteria. Without that overlap it is 1 measured pass + 18 with no
 signal + 6 static signals.
 
 `--json` gives the same thing machine-readably (checks + verdict counters).
@@ -323,8 +323,8 @@ owns and no exemption explains**.
 
 ## What it measures
 
-The tool prints all 20 criteria in Chinese; the names below are the English
-names for the same 20, one-to-one (the mapping is in
+The tool prints all 25 criteria in Chinese; the names below are the English
+names for the same 25, one-to-one (the mapping is in
 [references/criteria.md](skills/attest/references/criteria.md)). **Measured**
 means attest ran something; **static signal** means it read the source, and a
 static signal can never carry a pass on its own.
@@ -362,6 +362,11 @@ party and derived by the other, so a gap on either side is named in the report.
 | the plan matches the machine-derived decision points | **Static signal.** The decision points are reverse-derived from the source and compared with the plan in both directions |
 | the decision points are covered | **Static signal.** Every high-risk decision point has an owning invariant or a written exemption, and the pin really exists |
 | every invariant reaches a decision point | **Static signal.** The other direction of the same reconciliation: every invariant has at least one decision point claiming it — one with none is only pinned by a single test case. A composite invariant that has no claiming decision point by nature can be exempted in the plan with `<!-- attest:invariant-exempt I3 reason="…" -->`; the exemption needs a real reason and is reported, never silent |
+| error paths never exercised | **Static signal.** Error-handling blocks extracted from the source, compared against line-level coverage: a block whose every line is uncovered was never reached by any test. Reported as a warning with the positions; a block that writes, changes state or decides authorisation is counted separately |
+| error handling has no observability | **Static signal.** An error-handling block with no log, report or metric call inside it is named; the ones that were also never exercised are counted separately |
+| dependency failure is tolerated | **Measured.** Injects one fault at a time into your repository's own aggregate test command and compares against a no-injection baseline: baseline green and still green means tolerated, baseline green and red means a blocking item. Attribution never reads the failure text |
+| fault behaviour is asserted | **Measured.** The test called the assertion entry point for the injected fault (`globalThis.__attest_assert_fault('F1')` / `builtins.__attest_assert_fault('F1')`). Tolerated but not asserted is a warning, not a blocker |
+| no half-written state after a fault | **Measured.** The plan names the table and how residual state is judged (`count` or `column:<col>=<values>`); the row counts before and after the injection come from the test lane's own database connection, and the report says which database was queried |
 
 ## Where the line is
 
@@ -395,7 +400,7 @@ than buried in a document:
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
-Every number in this repository comes from a command you can re-run: **46 / 46** regression suites, **11 / 11** golden fixtures, **7 / 7** behaviour evals, **0** security findings outside a rule-level allowlist.
+Every number in this repository comes from a command you can re-run: **47 / 47** regression suites, **11 / 11** golden fixtures, **7 / 7** behaviour evals, **0** security findings outside a rule-level allowlist.
 
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:

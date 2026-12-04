@@ -868,6 +868,7 @@ _TS_SCRIPT = r"""
 // attest 的 TypeScript AST 驱动脚本。跑在临时目录里，绝不写进用户仓库。
 //   node attest-ts.mjs probe   <pkgDir> <payload.json>
 //   node attest-ts.mjs analyze <pkgDir> <payload.json>
+//   node attest-ts.mjs error_blocks <pkgDir> <payload.json>
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import os from "node:os";
@@ -1285,6 +1286,104 @@ function analyzeFiles(backend, files) {
   return out;
 }
 
+// 错误处理块（error_blocks 模式）：出错了会走进去的那一段。
+// 三类节点：CatchClause / Promise 的 `.catch(...)` / `!== null` 的错误检查。
+// observable = 块里有没有把错误记下来的调用（关键词子串匹配，与 Python 侧同一份表）。
+const OBSERVABLE_WORDS = ["log", "logger", "warn", "error", "report", "emit",
+                          "track", "metric", "span"];
+
+function observableName(name) {
+  const low = String(name == null ? "" : name).toLowerCase();
+  return OBSERVABLE_WORDS.some((w) => low.indexOf(w) >= 0);
+}
+
+function calleeNameOf(SK, node) {
+  const e = node.expression;
+  if (!e) return "";
+  if (e.kind === SK.Identifier) return text(e) || "";
+  if (e.kind === SK.PropertyAccessExpression) {
+    const obj = e.expression && e.expression.kind === SK.Identifier
+      ? (text(e.expression) || "") : "";
+    const nm = text(e.name) || "";
+    return obj ? obj + "." + nm : nm;
+  }
+  return "";
+}
+
+function hasObservableCall(backend, node) {
+  const SK = backend.syntaxKind;
+  let found = false;
+  const walk = (n) => {
+    if (found) return;
+    if ((n.kind === SK.CallExpression || n.kind === SK.NewExpression) &&
+        observableName(calleeNameOf(SK, n))) { found = true; return; }
+    backend.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+function collectErrorBlocks(backend, files) {
+  const SK = backend.syntaxKind;
+  const out = [];
+  for (let i = 0; i < files.length; i++) {
+    const sf = backend.sourceFiles[i];
+    const rel = files[i].rel;
+    const src = String(sf.text || "");
+    const startOf = (n) => {
+      try { const p = n.getStart(sf); if (typeof p === "number") return p; } catch (e) {}
+      try { const p = n.getStart(); if (typeof p === "number") return p; } catch (e) {}
+      return typeof n.pos === "number" ? n.pos : 0;
+    };
+    const endOf = (n) => {
+      try { const p = n.getEnd(); if (typeof p === "number") return p; } catch (e) {}
+      return typeof n.end === "number" ? n.end : 0;
+    };
+    const lineOf = (pos) => {
+      try { return sf.getLineAndCharacterOfPosition(pos).line + 1; } catch (e) { return 0; }
+    };
+    // 块尾落在**最后一个字符**所在的行：`}` 自己独占一行时不能算到下一行。
+    const endLineOf = (n) => {
+      const e = endOf(n);
+      return e > 0 ? lineOf(Math.max(e - 1, 0)) : lineOf(startOf(n));
+    };
+    const firstLine = (n) => src.slice(startOf(n), endOf(n)).split("\n")[0].trim();
+    // null 字面量按源码文本认，不靠 SyntaxKind.NullKeyword（少一个 kind 不至于静默少判）
+    const isNull = (n) => !!n && src.slice(startOf(n), endOf(n)).trim() === "null";
+    const opText = (n) => (n.operatorToken ? (backend.opMap[n.operatorToken.kind] || "") : "");
+    const push = (kind, node, detail) => {
+      out.push({ file: rel, start: lineOf(startOf(node)), end: endLineOf(node),
+                 kind: kind, observable: hasObservableCall(backend, node),
+                 detail: String(detail || "").slice(0, 80) });
+    };
+
+    const visit = (node) => {
+      const k = node.kind;
+      if (k === SK.CatchClause) {
+        push("catch", node, firstLine(node));
+      } else if (k === SK.CallExpression) {
+        const e = node.expression;
+        if (e && e.kind === SK.PropertyAccessExpression && text(e.name) === "catch") {
+          push("reject", node, firstLine(node));
+        }
+      } else if (k === SK.BinaryExpression) {
+        const op = opText(node);
+        if ((op === "!==" || op === "!=") && (isNull(node.left) || isNull(node.right))) {
+          // 块取包住这个检查的 if —— 光看表达式永远判不出「错误有没有被记下来」
+          const p = node.parent;
+          const target = (p && p.kind === SK.IfStatement && p.expression === node)
+            ? p : node;
+          push("errcheck", target, firstLine(node));
+        }
+      }
+      backend.forEachChild(node, visit);
+    };
+
+    visit(sf);
+  }
+  return out;
+}
+
 function probeKind(kind, file, dir) {
   try {
     const backend = kind === "B1" ? openB1([{ abs: file }])
@@ -1344,6 +1443,17 @@ if (mode === "probe") {
     const points = collectStructural(backend, payload.files);
     backend.close();
     emit({ ok: true, points: points }, 0);
+  } catch (e) {
+    emit({ ok: false, error: String((e && e.message) || e) }, 1);
+  }
+} else if (mode === "error_blocks") {
+  try {
+    const backend = payload.kind === "B1"
+      ? openB1(payload.files)
+      : openB2(payload.files, payload.cwd);
+    const blocks = collectErrorBlocks(backend, payload.files);
+    backend.close();
+    emit({ ok: true, blocks: blocks }, 0);
   } catch (e) {
     emit({ ok: false, error: String((e && e.message) || e) }, 1);
   }

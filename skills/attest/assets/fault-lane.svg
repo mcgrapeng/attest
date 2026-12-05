@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="399" viewBox="0 0 940 399" role="img" aria-label="attest · --fault-lane · 一次只注入一个故障点">
+<style>
+    .fl-mono { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+    .fl-sans { font-family: -apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif; }
+    .fl-num  { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-weight: 600; }
+    @keyframes fl-run {
+      0%   { transform: translateX(0); opacity: 0; }
+      6%   { opacity: 1; }
+      94%  { opacity: 1; }
+      100% { transform: translateX(834px); opacity: 0; }
+    }
+    @keyframes fl-slot-on {
+      0%, 100% { stroke: #30363d; }
+      12%, 30% { stroke: #39c5cf; }
+    }
+    @keyframes fl-log-on {
+      0%, 100% { opacity: .28; }
+      14%, 34% { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .fl-pulse { animation: fl-run 11s cubic-bezier(.4,0,.2,1) infinite; }
+      .fl-slot-0 { animation: fl-slot-on 11s ease-in-out infinite 5.0s; }
+      .fl-slot-1 { animation: fl-slot-on 11s ease-in-out infinite 5.9s; }
+      .fl-slot-2 { animation: fl-slot-on 11s ease-in-out infinite 6.8s; }
+      .fl-log-0  { animation: fl-log-on 11s ease-in-out infinite 5.5s; }
+      .fl-log-1  { animation: fl-log-on 11s ease-in-out infinite 6.4s; }
+      .fl-log-2  { animation: fl-log-on 11s ease-in-out infinite 7.6s; }
+    }
+    </style>
+<rect width="940" height="399" rx="12" fill="#0d1117" stroke="#30363d"/>
+<line x1="0" y1="34" x2="940" y2="34" stroke="#30363d" opacity=".7"/>
+<circle cx="18" cy="17" r="4" fill="#f85149" opacity=".55"/><circle cx="33" cy="17" r="4" fill="#d29922" opacity=".55"/><circle cx="48" cy="17" r="4" fill="#3fb950" opacity=".55"/>
+<text x="80" y="21" class="fl-mono" font-size="11" fill="#8b949e">attest · --fault-lane · 一次只注入一个故障点</text>
+<g class="fl-stage"><rect x="22" y="70" width="215" height="76" rx="8" fill="#161b22" stroke="#30363d"/><circle cx="40" cy="90" r="10" fill="none" stroke="#39c5cf" stroke-width="1.2"/><text x="40" y="94" text-anchor="middle" class="fl-num" font-size="11" fill="#39c5cf">1</text><text x="58" y="94" class="fl-sans" font-size="13" font-weight="600" fill="#c9d1d9">计划声明</text><text x="36" y="116" class="fl-mono" font-size="10.5" fill="#8b949e">故障策略节</text><text x="36" y="132" class="fl-mono" font-size="10.5" fill="#8b949e">→ 规格 JSON</text></g>
+<g class="fl-stage"><rect x="249" y="70" width="215" height="76" rx="8" fill="#161b22" stroke="#30363d"/><circle cx="267" cy="90" r="10" fill="none" stroke="#39c5cf" stroke-width="1.2"/><text x="267" y="94" text-anchor="middle" class="fl-num" font-size="11" fill="#39c5cf">2</text><text x="285" y="94" class="fl-sans" font-size="13" font-weight="600" fill="#c9d1d9">装补丁</text><text x="263" y="116" class="fl-mono" font-size="10.5" fill="#8b949e">NODE_OPTIONS</text><text x="263" y="132" class="fl-mono" font-size="10.5" fill="#8b949e">PYTHONPATH</text></g>
+<g class="fl-stage"><rect x="476" y="70" width="215" height="76" rx="8" fill="#161b22" stroke="#30363d"/><circle cx="494" cy="90" r="10" fill="none" stroke="#39c5cf" stroke-width="1.2"/><text x="494" y="94" text-anchor="middle" class="fl-num" font-size="11" fill="#39c5cf">3</text><text x="512" y="94" class="fl-sans" font-size="13" font-weight="600" fill="#c9d1d9">基线（无注入）</text><text x="490" y="116" class="fl-mono" font-size="10.5" fill="#8b949e">ATTEST_FAULT_SPEC=&quot;&quot;</text><text x="490" y="132" class="fl-mono" font-size="10.5" fill="#8b949e">跑一遍全量测试</text></g>
+<g class="fl-stage"><rect x="703" y="70" width="215" height="76" rx="8" fill="#161b22" stroke="#30363d"/><circle cx="721" cy="90" r="10" fill="none" stroke="#39c5cf" stroke-width="1.2"/><text x="721" y="94" text-anchor="middle" class="fl-num" font-size="11" fill="#39c5cf">4</text><text x="739" y="94" class="fl-sans" font-size="13" font-weight="600" fill="#c9d1d9">逐个故障点</text><text x="717" y="116" class="fl-mono" font-size="10.5" fill="#8b949e">F1 → F2 → F3</text><text x="717" y="132" class="fl-mono" font-size="10.5" fill="#8b949e">各跑一遍全量测试</text></g>
+<line x1="40" y1="168" x2="900" y2="168" stroke="#30363d" stroke-width="2"/><rect x="40" y="166" width="26" height="4" rx="2" fill="#39c5cf" class="fl-pulse"/>
+<g class="fl-slot fl-slot-0"><rect x="347" y="184" width="74" height="26" rx="6" fill="#161b22" stroke="#30363d"/><text x="384" y="201" text-anchor="middle" class="fl-mono" font-size="11" fill="#c9d1d9">F1</text></g>
+<g class="fl-slot fl-slot-1"><rect x="433" y="184" width="74" height="26" rx="6" fill="#161b22" stroke="#30363d"/><text x="470" y="201" text-anchor="middle" class="fl-mono" font-size="11" fill="#c9d1d9">F2</text></g>
+<g class="fl-slot fl-slot-2"><rect x="519" y="184" width="74" height="26" rx="6" fill="#161b22" stroke="#30363d"/><text x="556" y="201" text-anchor="middle" class="fl-mono" font-size="11" fill="#c9d1d9">F3</text></g>
+<text x="22" y="232" class="fl-sans" font-size="11" fill="#8b949e">观测日志（JSONL）</text>
+<g class="fl-log fl-log-0"><text x="22" y="252" class="fl-mono" font-size="11" fill="#8b949e">{"event":"injected","fault_id":"F1"}</text><text x="352" y="252" class="fl-sans" font-size="11" fill="#3fb950">注入生效</text></g>
+<g class="fl-log fl-log-1"><text x="22" y="271" class="fl-mono" font-size="11" fill="#8b949e">{"event":"asserted","fault_id":"F1"}</text><text x="352" y="271" class="fl-sans" font-size="11" fill="#3fb950">有断言</text></g>
+<g class="fl-log fl-log-2"><text x="22" y="290" class="fl-mono" font-size="11" fill="#8b949e">{"event":"unsupported","fault_id":"F2"}</text><text x="352" y="290" class="fl-sans" font-size="11" fill="#d29922">拦不到</text></g>
+<text x="22" y="315" class="fl-sans" font-size="11" fill="#3fb950">基线绿 + 注入后仍绿 ⇒ 容忍</text><text x="402" y="315" class="fl-sans" font-size="11" fill="#d29922">基线绿 + 注入后变红 ⇒ 阻塞项</text>
+<text x="22" y="341" class="fl-sans" font-size="11" fill="#8b949e">五条判据</text>
+<g class="fl-chip"><rect x="22" y="353" width="156" height="24" rx="12" fill="#161b22" stroke="#30363d"/><text x="100" y="369" text-anchor="middle" class="fl-sans" font-size="10.5" fill="#c9d1d9">错误路径从未被测试触达</text></g>
+<g class="fl-chip"><rect x="186" y="353" width="132" height="24" rx="12" fill="#161b22" stroke="#30363d"/><text x="252" y="369" text-anchor="middle" class="fl-sans" font-size="10.5" fill="#c9d1d9">错误处理缺可观测性</text></g>
+<g class="fl-chip"><rect x="326" y="353" width="107" height="24" rx="12" fill="#161b22" stroke="#30363d"/><text x="380" y="369" text-anchor="middle" class="fl-sans" font-size="10.5" fill="#c9d1d9">依赖故障可容忍</text></g>
+<g class="fl-chip"><rect x="441" y="353" width="107" height="24" rx="12" fill="#161b22" stroke="#30363d"/><text x="495" y="369" text-anchor="middle" class="fl-sans" font-size="10.5" fill="#c9d1d9">故障行为有断言</text></g>
+<g class="fl-chip"><rect x="557" y="353" width="132" height="24" rx="12" fill="#161b22" stroke="#30363d"/><text x="623" y="369" text-anchor="middle" class="fl-sans" font-size="10.5" fill="#c9d1d9">故障后无半成品状态</text></g>
+</svg>

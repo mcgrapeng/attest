@@ -174,6 +174,37 @@ evidence is green, the plan is confirmed, and nothing is unclaimed — which is
 what "may go into the delivery pipeline" means. It is a summary, not another
 criterion: the criteria count and the exit code do not change.
 
+## The fault lane
+
+A coverage number says the code ran. It does not say what happens when the
+database refuses the connection, the downstream times out, or a write fails
+halfway. `--fault-lane` turns that open question into evidence: it reads the
+fault points your plan declares, injects them one at a time into your
+repository's own aggregate test command, and compares each run against a
+no-injection baseline.
+
+<div align="center">
+  <img alt="attest's fault lane: the plan's fault-policy section compiles into a spec, the patch is loaded into the target repository's own test process, one baseline run with no injection is compared against one full run per fault point, and the observation log turns each injection into evidence for five criteria"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/fault-lane.en.svg"
+       width="940">
+</div>
+
+Three things the lane is deliberate about:
+
+- **One fault at a time.** A red run names the fault that caused it; two faults
+  injected together cannot be told apart.
+- **In-process interception, so the evidence is medium strength.** What gets
+  injected is a *fake* fault, not a real network outage or a stopped container,
+  and every line of the report names the method. Tolerating an injected fault is
+  evidence about your degradation path, not proof that the system survives a
+  real incident.
+- **Explicit opt-in.** It costs one baseline run plus one full run per fault
+  point. Without the flag the three measured criteria are *not measured* rather
+  than passed.
+
+The five criteria it feeds are listed with their measurement in
+[What it measures](#what-it-measures).
+
 ## Install
 
 ```bash

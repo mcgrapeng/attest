@@ -5,7 +5,7 @@ description: >-
 author: attest contributors
 branding:
   icon: check-square
-  color: teal
+  color: green
 
 inputs:
   module:

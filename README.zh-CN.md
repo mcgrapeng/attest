@@ -280,7 +280,7 @@ attest 跑的是仓库自己的 test 命令。
 <div align="center">
   <img alt="attest 的真实输出：对 attest 自己 fixture 跑的一次就绪度检查。报告分四段 —— 已实测、静态信号、未实测、本工具不判定 —— 最后一行结论把 18 项说成「无信号」，而不是「通过」。工具打印的是中文，references/criteria.md 给出中英对照。"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
-       width="574">
+       width="100%">
 </div>
 
 ```

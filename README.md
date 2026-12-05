@@ -324,8 +324,7 @@ the same run in English:
 <div align="center">
   <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 18 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
-       width="574">
-</div>
+       width="100%"></div>
 
 | Part of the report | What it says |
 | --- | --- |

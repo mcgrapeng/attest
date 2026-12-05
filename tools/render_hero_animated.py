@@ -35,10 +35,10 @@ BAND = "#39c5cf"
 DIM = "#8b949e"
 
 
-def render(lines: list[str]) -> str:
+def render(lines: list[str], cols: int = COLS) -> str:
     wrapped: list[str] = []
     for ln in lines:
-        wrapped.extend(wrap(ln, COLS))
+        wrapped.extend(wrap(ln, cols))
     longest = max((width(x) for x in wrapped), default=1)
     w = PAD * 2 + longest * (FS * 0.6)
     title_h = 30
@@ -131,10 +131,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fixture", default="fixtures/ts-colocated")
     ap.add_argument("--out", default=str(OUT))
+    ap.add_argument("--cols", type=int, default=102,
+                    help="折行列数。画布宽 = 2*PAD + 最长行 * 8.4px；README 栏宽 894，"
+                         "102 让图正好铺满栏宽且字号仍是 ~14px（旧的 64 只占栏宽六成，"
+                         "README 里写 width=574 时又窄又小）")
     args = ap.parse_args()
-    svg = render(report_text(args.fixture))
+    svg = render(report_text(args.fixture), args.cols)
     Path(args.out).write_text(svg, encoding="utf-8")
-    print(f"已生成 {args.out}（{len(svg) / 1024:.1f} KB）")
+    print(f"已生成 {args.out}（{len(svg) / 1024:.1f} KB，cols={args.cols}）")
     return 0
 
 

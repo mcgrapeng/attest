@@ -1,19 +1,18 @@
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark-dark.png">
-    <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="44">
+    <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="56">
   </picture>
   <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
-  <p><strong>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</strong></p>
-  <p><sub>25 criteria · four kinds of evidence · one command</sub></p>
+  <p>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</p>
+  <p><sub>25 criteria · 4 kinds of evidence · 1 command · 8 things it refuses to judge</sub></p>
 </div>
 
 <div align="center">
 
-[![CI](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg)](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml)
-[![skills.sh](https://skills.sh/b/mcgrapeng/attest)](https://skills.sh/b/mcgrapeng/attest)
-[![Python](https://img.shields.io/badge/python-3.11%2B-0F766E?style=flat-square)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=flat-square)](LICENSE)
+[![CI](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg)](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml) [![Tag](https://img.shields.io/github/v/tag/mcgrapeng/attest?style=for-the-badge&color=0F766E&label=tag)](https://github.com/mcgrapeng/attest/tags) [![Python](https://img.shields.io/badge/python-3.11%2B-0F766E?style=for-the-badge)](https://www.python.org/) [![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=for-the-badge)](LICENSE)
+
+<sub>Also on [skills.sh](https://skills.sh/b/mcgrapeng/attest)</sub>
 
 <sub><b>English</b> · <a href="README.zh-CN.md">中文</a> — two languages, one page: same sections, same order, same numbers.</sub>
 
@@ -32,9 +31,9 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 ```
 
 <div align="center">
-  <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 18 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
-       width="574">
+  <img alt="attest overview: 25 criteria split into 1 measured pass, 6 static signals and 18 with no signal, next to the 8 things attest refuses to judge, above the verdict line of a real run"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.en.svg"
+       width="894">
 </div>
 
 ## Your five questions
@@ -66,14 +65,14 @@ The mutation check sets no score. How many mutants have to die is your
 project's threshold, not attest's call — and a sample of dead mutants is not the
 same as a strong suite, which the report says rather than hides.
 
-**What this does not settle.** A pin proves that a behaviour contract hangs on a
-test case that exists. It does not prove that the contract is the right reading
-of the requirement. Requirement understanding, product behaviour, performance,
-security, availability, operational readiness, concurrency correctness and
-behaviour at scale are out of scope by design: the report lists all eight every
-time and asks who owns each one. A static signal never carries a pass on its own,
-and anything that could not be measured is reported as *not measured*, with the
-missing precondition named.
+> **What this does not settle.** A pin proves that a behaviour contract hangs on a
+> test case that exists. It does not prove that the contract is the right reading
+> of the requirement. Requirement understanding, product behaviour, performance,
+> security, availability, operational readiness, concurrency correctness and
+> behaviour at scale are out of scope by design: the report lists all eight every
+> time and asks who owns each one. A static signal never carries a pass on its own,
+> and anything that could not be measured is reported as *not measured*, with the
+> missing precondition named.
 
 **So what is attest?** The auditor and the designer of a test suite. It derives
 what the code says should be tested, holds the plan and the code against each
@@ -264,7 +263,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.36
+      - uses: mcgrapeng/attest@v0.1.37
         with:
           module: src/auth
 ```
@@ -315,12 +314,18 @@ to a warning or to *not measured*.
 
 ## The report
 
-The image at the top of this page is a real run against attest's own fixture
+The image below is a real run against attest's own fixture
 (`fixtures/ts-colocated`). attest prints in Chinese: the criterion names, the
 four evidence sections and the verdict line are what you read in your terminal.
 The English↔Chinese name mapping is in
 [references/criteria.md](skills/attest/references/criteria.md). This page states
 the same run in English:
+
+<div align="center">
+  <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 18 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
+       width="574">
+</div>
 
 | Part of the report | What it says |
 | --- | --- |
@@ -447,7 +452,7 @@ than buried in a document:
 
 ## Status
 
-**Actively developed. Released as `v0.1.36`.** The criteria and the skill
+**Actively developed. Released as `v0.1.37`.** The criteria and the skill
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 

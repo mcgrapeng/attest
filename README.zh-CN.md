@@ -1,19 +1,18 @@
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark-dark.png">
-    <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="44">
+    <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="56">
   </picture>
   <p><strong>把「这个模块能不能交付？」从一个覆盖率百分比，变成一份可机读、可核对、可审计的证据清单。</strong></p>
-  <p><strong>它从不输出裁决，只输出证据 —— 并点名那八项它拒绝判定的事。</strong></p>
-  <p><sub>25 条判据 · 四档证据 · 一条命令</sub></p>
+  <p>它从不输出裁决，只输出证据 —— 并点名那八项它拒绝判定的事。</p>
+  <p><sub>25 条判据 · 四档证据 · 一条命令 · 八项拒绝判定</sub></p>
 </div>
 
 <div align="center">
 
-[![CI](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg)](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml)
-[![skills.sh](https://skills.sh/b/mcgrapeng/attest)](https://skills.sh/b/mcgrapeng/attest)
-[![Python](https://img.shields.io/badge/python-3.11%2B-0F766E?style=flat-square)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=flat-square)](LICENSE)
+[![CI](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg)](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml) [![Tag](https://img.shields.io/github/v/tag/mcgrapeng/attest?style=for-the-badge&color=0F766E&label=tag)](https://github.com/mcgrapeng/attest/tags) [![Python](https://img.shields.io/badge/python-3.11%2B-0F766E?style=for-the-badge)](https://www.python.org/) [![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=for-the-badge)](LICENSE)
+
+<sub>也在 [skills.sh](https://skills.sh/b/mcgrapeng/attest) 上</sub>
 
 <sub><a href="README.md">English</a> · <b>中文</b> —— 两种语言是同一页：章节、顺序、数字完全一致。</sub>
 
@@ -32,9 +31,9 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 ```
 
 <div align="center">
-  <img alt="attest 的真实输出：对 attest 自己 fixture 跑的一次就绪度检查。报告分四段 —— 已实测、静态信号、未实测、本工具不判定 —— 最后一行结论把 18 项说成「无信号」，而不是「通过」。工具打印的是中文，references/criteria.md 给出中英对照。"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
-       width="574">
+  <img alt="attest 总览：25 条判据分成 1 项实测通过、6 条静态信号、18 项无信号，旁边是它拒绝判定的八项，下面是一次真实运行的结论行"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.svg"
+       width="894">
 </div>
 
 ## 你的五个问题
@@ -60,11 +59,11 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 变异检查不设分数线 ——「要杀死多少个变异才算够」是项目的门槛，不是工具能替项目定的；
 而且一小撮变异被杀，也不等于这套测试强，报告里是这么说的，不是藏起来。
 
-**它不解决什么。** 钉只能证明「这条行为契约挂在一个真实存在的用例上」，不能证明
-「这条行为契约就是需求的正确理解」。需求是否被理解对、产品行为、性能、安全、可用性、
-运维就绪、并发正确性、容量与规模行为这八项按设计不判 —— 报告每次都把它们列出来，并问
-每项由谁负责。静态信号永远不能单独撑起一个「通过」；测不了的东西报「未实测」，并点名
-缺哪个前提。
+> **它不解决什么。** 钉只能证明「这条行为契约挂在一个真实存在的用例上」，不能证明
+> 「这条行为契约就是需求的正确理解」。需求是否被理解对、产品行为、性能、安全、可用性、
+> 运维就绪、并发正确性、容量与规模行为这八项按设计不判 —— 报告每次都把它们列出来，并问
+> 每项由谁负责。静态信号永远不能单独撑起一个「通过」；测不了的东西报「未实测」，并点名
+> 缺哪个前提。
 
 **那 attest 到底是什么？** 是测试体系的**审计者与设计者**：它推导代码说该被测到什么，
 把计划与代码互相对账，证明钉住的用例真能在缺陷上失败，然后跑一遍，把「证明了什么、
@@ -228,7 +227,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.36
+      - uses: mcgrapeng/attest@v0.1.37
         with:
           module: src/auth
 ```
@@ -275,8 +274,14 @@ attest 跑的是仓库自己的 test 命令。
 
 ## 报告长什么样
 
-上面那张图就是 attest 自己 fixture（`fixtures/ts-colocated`）的真实输出。工具的输出是中文 ——
+下面这张图就是 attest 自己 fixture（`fixtures/ts-colocated`）的真实输出。工具的输出是中文 ——
 判据名与结论行就是你终端里看到的东西：
+
+<div align="center">
+  <img alt="attest 的真实输出：对 attest 自己 fixture 跑的一次就绪度检查。报告分四段 —— 已实测、静态信号、未实测、本工具不判定 —— 最后一行结论把 18 项说成「无信号」，而不是「通过」。工具打印的是中文，references/criteria.md 给出中英对照。"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
+       width="574">
+</div>
 
 ```
 将执行的仓库脚本：测试车道（逐个测试文件跑 $ node --test <测试文件>）
@@ -387,7 +392,7 @@ attest 跑的是仓库自己的 test 命令。
 
 ## 状态
 
-**在维护中，已发 `v0.1.36`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
+**在维护中，已发 `v0.1.37`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
 仓库里的每个数字都来自一条你能重跑的命令：**47 / 47** 回归套件、**13 / 13** 黄金 fixture、

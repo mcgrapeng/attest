@@ -33,7 +33,7 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 <div align="center">
   <img alt="attest 总览：25 条判据分成 1 项实测通过、6 条静态信号、18 项无信号，旁边是它拒绝判定的八项，下面是一次真实运行的结论行"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.svg"
-       width="894">
+       width="100%">
 </div>
 
 ## 你的五个问题
@@ -78,7 +78,7 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 <div align="center">
   <img alt="attest 报告里的四档证据：已实测、静态信号、未实测、本工具不判定"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/evidence-kinds.svg"
-       width="794">
+       width="100%">
 </div>
 
 | 证据种类 | 什么意思 |
@@ -117,7 +117,7 @@ itest 车道能被找到、也能用 `--include-itest` 跑起来，但 pytest �
 <div align="center">
   <img alt="attest 的两条线：线A 生成计划（req_plan.py new → 填不变式与判定点归属 → scaffold + check），线B 验收交付（readiness.py 跑目标仓库自己的测试车道、覆盖率闸与对账脚本，然后报出四档证据）"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.svg"
-       width="820">
+       width="100%">
 </div>
 
 **线A 写计划** —— `skills/attest/scripts/req_plan.py`：
@@ -158,7 +158,7 @@ agent 确认，报告会写清是谁确认的）、认领那八项本工具不�
 <div align="center">
   <img alt="attest 的故障车道：计划的故障策略节编译成规格，补丁装进目标仓库自己的测试进程，一次无注入的基线与每个故障点各一遍全量测试比对，观测日志把每次注入变成五条判据的证据"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/fault-lane.svg"
-       width="940">
+       width="100%">
 </div>
 
 三件它刻意做对的事：
@@ -333,7 +333,7 @@ attest 跑的是仓库自己的 test 命令。
 <div align="center">
   <img alt="attest 的双向对账：计划里的判定点列 ⇄ 代码里推导出的判定点，高危判定点 ⇄ 认领它的不变式，不变式 ⇄ 认领它的判定点 —— 每一头都标着是人写还是机器推"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/reconcile-2way.svg"
-       width="880">
+       width="100%">
 </div>
 
 | 判据 | 怎么测 |

@@ -33,7 +33,7 @@ python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 <div align="center">
   <img alt="attest overview: 25 criteria split into 1 measured pass, 6 static signals and 18 with no signal, next to the 8 things attest refuses to judge, above the verdict line of a real run"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.en.svg"
-       width="894">
+       width="100%">
 </div>
 
 ## Your five questions
@@ -91,7 +91,7 @@ sorted into four kinds:
 <div align="center">
   <img alt="The four kinds of evidence attest reports: measured, static signal, not measured, not judged"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/evidence-kinds.en.svg"
-       width="794">
+       width="100%">
 </div>
 
 | Evidence kind | What it means |
@@ -134,7 +134,7 @@ the tools you already have:
 <div align="center">
   <img alt="attest's two lines: line A writes the requirement test plan (req_plan.py new → fill the invariants and the decision-point ownership → scaffold + check), line B verifies the delivery (readiness.py runs the target repository's own test lane, coverage gate and reconciliation script, then reports four kinds of evidence)"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.en.svg"
-       width="820">
+       width="100%">
 </div>
 
 **Line A writes the plan** — `skills/attest/scripts/req_plan.py`:
@@ -185,7 +185,7 @@ no-injection baseline.
 <div align="center">
   <img alt="attest's fault lane: the plan's fault-policy section compiles into a spec, the patch is loaded into the target repository's own test process, one baseline run with no injection is compared against one full run per fault point, and the observation log turns each injection into evidence for five criteria"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/fault-lane.en.svg"
-       width="940">
+       width="100%">
 </div>
 
 Three things the lane is deliberate about:
@@ -378,7 +378,7 @@ party and derived by the other, so a gap on either side is named in the report.
 <div align="center">
   <img alt="attest's two-way reconciliation: the plan's decision-point list against the decision points derived from the code, high-risk decision points against the invariants that claim them, and invariants against the decision points that claim them — each side marked human-written or machine-derived"
        src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/reconcile-2way.en.svg"
-       width="880">
+       width="100%">
 </div>
 
 | Criterion | How attest measures it |

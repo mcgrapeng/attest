@@ -475,7 +475,7 @@ def test_half_state_is_normalised_by_baseline_delta() -> None:
         R._psql, R.shutil.which = fake_psql, fake_which
         R.aggregate_test_command = lambda mod, rt: ("true", [])
         R._run_aggregate = fake_run
-        os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
+        os.environ["DATABASE_URL"] = "postgres://127.0.0.1:5432/fx"
         try:
             return R.run_fault_lane(
                 m, root, [FaultSpec(id="F1", kind="http", mode="timeout",
@@ -542,7 +542,7 @@ def test_same_table_two_residuals_are_measured_separately() -> None:
     R._psql, R.shutil.which = fake_psql, fake_which
     R.aggregate_test_command = lambda mod, rt: ("true", [])
     R._run_aggregate = lambda ws, cmd, extra, env, timeout: (0, "")
-    os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
+    os.environ["DATABASE_URL"] = "postgres://127.0.0.1:5432/fx"
     try:
         lane = R.run_fault_lane(
             m, root, [FaultSpec(id="F1", kind="http", mode="timeout",

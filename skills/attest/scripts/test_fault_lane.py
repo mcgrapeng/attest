@@ -477,7 +477,7 @@ def test_rows_are_per_table_not_summed() -> None:
     old_psql, old_which = R._psql, R.shutil.which
     old_url = os.environ.get("DATABASE_URL")
     R._psql, R.shutil.which = fake_psql, fake_which
-    os.environ["DATABASE_URL"] = "postgres://u:p@127.0.0.1:5432/fx"
+    os.environ["DATABASE_URL"] = "postgres://127.0.0.1:5432/fx"
     try:
         res = R.run_fault_lane(module_of(root), root, [spec(), spec(fid="F2")],
                                timeout=60,

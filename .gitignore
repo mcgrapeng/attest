@@ -46,3 +46,23 @@ docs/
 
 # 本机浏览器 MCP 产物
 .playwright-mcp/
+
+# 凭据与环境变量（防误提交：密钥、token、私钥一律不入库）
+.env
+.env.*
+.envrc
+*.pem
+*.key
+
+# 本机依赖与虚拟环境（体积大，且 .npmrc / pip.conf 里可能带 token）
+node_modules/
+.venv/
+venv/
+
+# 本机生成物
+coverage/
+htmlcov/
+*.log
+
+# IDE 的机器本地目录
+.vscode/

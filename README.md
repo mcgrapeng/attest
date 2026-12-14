@@ -430,6 +430,16 @@ than buried in a document:
 - **The mutation-based checks only run when you ask.** `--mutation-check` and
   `--discriminating auto|quick|full` copy your code and break it on purpose, which
   is worth the time only when you want the proof.
+- **The mutation engine is its own, and that is a decision, not an oversight.**
+  Stryker and mutmut answer a different question: *how many of the mutants does
+  this suite kill?* — they instrument the project and run the whole test runner.
+  attest's second mutation criterion asks something narrower: *does **this one
+  pin** kill this class of defect?* That needs a mutation at the pinned location
+  and the **one** pinned test case as the only witness. Neither Stryker nor mutmut
+  can do that: their per-test coverage analysis decides which test can kill which
+  mutant, it does not restrict the run to one case. Keeping the engine in-house
+  also keeps the promise of zero third-party dependencies and the guarantee that
+  your repository is never written to — the mutants live in a copy.
 - **The fault lane only runs when you ask.** `--fault-lane` runs your repository's
   own aggregate test command once with no injection and once per declared fault
   point, so it costs fault points + 1 full test runs; without the flag the three
@@ -461,7 +471,13 @@ Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:
 
 - **Trigger recall is 0.5** on the machine where it was measured: that number
-  is about the competition on that machine, not about the description.
+  is about the competition on that machine, not about the description. And most
+  of it is not the description's fault either — it is the **measurement
+  window's**: measured across 20 queries, 16 of the "did not trigger" results
+  were the model still exploring the repository when `--max-turns` cut it off.
+  Counted only over the samples with a wide enough window, the recall is 1.0.
+  Any citation of that number has to carry the `--max-turns` and the timeout
+  it was measured with.
 - **Windows is not verified end to end.** The runtime and the installer are
   cross-platform; the repo's own dev scripts need bash.
 - **The self-check copy has no `node_modules`** by default; `--self-check-deps`

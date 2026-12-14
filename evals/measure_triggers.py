@@ -111,10 +111,18 @@ def triggered_in_stream(stdout: str) -> tuple[bool, list[str]]:
 
 
 def considered_in_thinking(stdout: str) -> bool:
-    """模型的**思考**里有没有把我们当候选。
+    """模型有没有把我们当候选。
 
-    skill 列表一直��模型的上下文里，所以"没提到"不等于"没看见"。真正要问的是：
+    skill 列表一直在模型的上下文里，所以"没提到"不等于"没看见"。真正要问的是：
     描述够不够显眼，让我们在候选集里出现过一次。
+
+    **读所有内容块，不只读 thinking**：Claude Code 的 `-p --output-format
+    stream-json` 在较新版本里**不再输出 thinking 块**（实测 2026-12-14：content
+    里只有 `text` 与 `tool_use`，`thinking` 一个都没有）⇒ 只认 thinking 的实现会让
+    这个指标**恒为 false**，把"模型没考虑我们"和"我们没测到"混成一件事。
+    现在退化成扫 `text` + `thinking` 全部内容。
+
+    指标本身的口径没变：**模型在输出里提到了我们**（说明 skill 列表里它显眼）。
     """
     markers = ("attest", "交付就绪度", "测试就绪度", "需求测试计划")
     for line in stdout.splitlines():
@@ -128,15 +136,21 @@ def considered_in_thinking(stdout: str) -> bool:
         if ev.get("type") != "assistant":
             continue
         for c in (ev.get("message") or {}).get("content") or []:
-            if isinstance(c, dict) and c.get("type") == "thinking":
-                th = c.get("thinking") or ""
-                if any(mk in th for mk in markers):
-                    return True
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "thinking":
+                blob = c.get("thinking") or ""
+            elif c.get("type") == "text":
+                blob = c.get("text") or ""
+            else:
+                continue
+            if any(mk in blob for mk in markers):
+                return True
     return False
 
 
 def run_query(query: str, timeout: int, max_turns: int
-               ) -> tuple[bool, str, float, list[str]]:
+               ) -> tuple[bool, str, float, list[str], bool, bool]:
     work = Path(tempfile.mkdtemp(prefix="trig-"))
     try:
         build_fixture_repo(work)
@@ -147,7 +161,9 @@ def run_query(query: str, timeout: int, max_turns: int
                                   text=True, encoding="utf-8",
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
-            return False, "超时（模型没在时限内决定）", 0.0, [], False
+            # 超时 = 模型还在探仓库，没走到加载 skill 那一步 ⇒ **窗口不够**，
+            # 不是「描述不匹配」。
+            return False, "超时（模型没在时限内决定）", 0.0, [], False, True
         hit, names = triggered_in_stream(proc.stdout)
         considered = considered_in_thinking(proc.stdout)
         # 模型实际加载了哪些别的 skill —— 用来区分"我们没被选中"和
@@ -187,7 +203,12 @@ def run_query(query: str, timeout: int, max_turns: int
                 continue
             if ev.get("type") == "result":
                 cost = float(ev.get("total_cost_usd") or 0.0)
-        return hit, note, cost, others, considered
+        # **窗口不够**：退出码非 0 = --max-turns 用完了；超时同理。
+        # 但**已经触发了**就不算 —— 模型在最后一轮里加载了 skill，退出码非 0
+        # 只是它没来得及把话说完。窗口不足只针对「本来可能触发、但没轮到
+        # 加载 skill 那一步」的样本。
+        window_short = (not hit) and proc.returncode != 0
+        return hit, note, cost, others, considered, window_short
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -203,9 +224,11 @@ def main() -> int:
     ap.add_argument("--max-turns", type=int, default=3,
                     help="给模型几轮：1 会让它来不及加载 skill（测量偏保守）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--eval-set", type=Path, default=EVAL_SET,
+                    help="用别的评测集（做 description A/B 时跑子集，省钱省时间）")
     args = ap.parse_args()
 
-    queries = json.loads(EVAL_SET.read_text(encoding="utf-8"))
+    queries = json.loads(args.eval_set.read_text(encoding="utf-8"))
     if args.only is not None:
         queries = [queries[args.only]]
     elif args.lo is not None or args.hi is not None:
@@ -214,13 +237,14 @@ def main() -> int:
         queries = queries[lo:hi]
     results = []
     for i, q in enumerate(queries, 1):
-        hit, note, cost, others, considered = run_query(
+        hit, note, cost, others, considered, window_short = run_query(
             q["query"], args.timeout, args.max_turns)
         want = bool(q["should_trigger"])
         ok = hit == want
         results.append({"i": i, "query": q["query"], "should_trigger": want,
                         "triggered": hit, "pass": ok, "note": note,
                         "considered": considered,
+                        "window_short": window_short,
                         "other_skills": others,
                         "cost_usd": round(cost, 4)})
         if not args.json:
@@ -237,8 +261,23 @@ def main() -> int:
     recall = tp / (tp + fn) if (tp + fn) else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
     considered_n = sum(1 for r in results if r.get("considered"))
+    # **窗口不足**的样本：--max-turns 用完或超时 ⇒ 模型还没走到加载 skill 那一步。
+    # 那里的「没触发」是**测量窗口不够**，不是描述不匹配。
+    short_n = sum(1 for r in results if r.get("window_short"))
+    short_pos = sum(1 for r in results if r.get("window_short")
+                    and r["should_trigger"])
+    # 判定充分的正例（窗口够的）：召回率只按这批算，否则「窗口不够」会被
+    # 误算成「描述不行」⇒ 拿测量噪声去改 description（这正是历史上踩过的坑）。
+    pos_judged = [r for r in results
+                  if r["should_trigger"] and not r.get("window_short")]
+    tp_j = sum(1 for r in pos_judged if r["triggered"])
+    recall_judged = (tp_j / len(pos_judged)) if pos_judged else 0.0
     summary = {"total": len(results),
                "considered": considered_n,
+               "window_short": short_n,
+               "window_short_positive": short_pos,
+               "positive_judged": len(pos_judged),
+               "recall_judged": round(recall_judged, 3),
                "cost_usd": round(sum(r.get("cost_usd", 0.0) for r in results), 4),
                "passed": sum(1 for r in results if r["pass"]),
                "precision": round(precision, 3), "recall": round(recall, 3),
@@ -252,8 +291,14 @@ def main() -> int:
               f" · F1 {summary['f1']}"
               f"（误触发 {fp}，漏触发 {fn}）"
               f" · 本次花销 ${summary['cost_usd']}")
-        print(f"  模型在思考里把我们当候选的：{considered_n}/{len(results)}"
-              f"（这是描述显眼度的指标 —— skill 列表本来就在上下文里）")
+        print(f"  模型把我们当候选的：{considered_n}/{len(results)}"
+              f"（描述显眼度的指标 —— skill 列表本来就在上下文里）")
+        if short_n:
+            print(f"  窗口不足（--max-turns 用完或超时）：{short_n}/{len(results)}"
+                  f"，其中正例 {short_pos} 条 ⇒ 这些「没触发」是**测量窗口不够**，"
+                  f"不是描述不匹配")
+            print(f"  只按窗口够的正例算召回率：{tp_j}/{len(pos_judged)}"
+                  f" = {recall_judged}")
     return 0 if summary["passed"] == summary["total"] else 1
 
 

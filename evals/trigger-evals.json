@@ -1,5 +1,5 @@
 [
-  {"query": "下周三要开工做「订单导出」这个功能，代码在 src/orders/。先别写代码 —— 帮我把测试计划列出来：哪些维度要覆盖、用仓库自己的哪些测试车道、已有��些 helper 能直接复用", "should_trigger": true},
+  {"query": "下周三要开工做「订单导出」这个功能，代码在 src/orders/。先别写代码 —— 帮我把测试计划列出来：哪些维度要覆盖、用仓库自己的哪些测试车道、已有哪些 helper 能直接复用", "should_trigger": true},
   {"query": "help me write a test plan for the new billing endpoint before I start coding", "should_trigger": true},
   {"query": "我们要把 src/billing 这个模块交付给客户了，跑一下交付就绪度 —— 但别只给我一句「可以交付」，已经实测证明的、还没测出来的、这条工具根本判不了的，分开说", "should_trigger": true},
   {"query": "can we ship src/billing? don't just say yes or no, tell me what's actually proven and what isn't", "should_trigger": true},

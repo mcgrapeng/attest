@@ -470,14 +470,14 @@ Every number in this repository comes from a command you can re-run: **47 / 47**
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:
 
-- **Trigger recall is 0.5** on the machine where it was measured: that number
-  is about the competition on that machine, not about the description. And most
-  of it is not the description's fault either — it is the **measurement
-  window's**: measured across 20 queries, 16 of the "did not trigger" results
-  were the model still exploring the repository when `--max-turns` cut it off.
-  Counted only over the samples with a wide enough window, the recall is 1.0.
-  Any citation of that number has to carry the `--max-turns` and the timeout
-  it was measured with.
+- **Trigger recall is 0.889 on the machines where it was measured** (measured over
+  the samples with a wide enough measurement window): that number is about the
+  competition on that machine, not about the description. Older records said 0.5,
+  and most of that gap was **the measurement, not the description** — across 20
+  queries, 16 of the "did not trigger" results were the model still exploring the
+  repository when `--max-turns` cut it off. Any citation of a recall number has to
+  carry the `--max-turns`, the timeout, and whether it is the all-samples or the
+  judged-samples figure.
 - **Windows is not verified end to end.** The runtime and the installer are
   cross-platform; the repo's own dev scripts need bash.
 - **The self-check copy has no `node_modules`** by default; `--self-check-deps`

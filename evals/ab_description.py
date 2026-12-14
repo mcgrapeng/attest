@@ -125,6 +125,13 @@ def main() -> int:
     want = {i: bool(q["should_trigger"]) for i, q in enumerate(subset, 1)}
     cands = json.loads(args.candidates.read_text(encoding="utf-8"))
 
+    # **评测集快照**：跑到一半改了评测集文件，后面的候选就跑在**不同的样本**上
+    # ⇒ 候选之间不可比（踩过一次：候选 C 跑 20 条，改文件后候选 B 跑 26 条）。
+    # 所以先把内容冻到临时文件，每一轮都用这份快照。
+    snap = Path(tempfile.mkdtemp(prefix="ab-evalset-")) / "eval.json"
+    snap.write_text(json.dumps(subset, ensure_ascii=False), encoding="utf-8")
+    print(f"评测集快照：{snap}（{len(subset)} 条）")
+
     skill_md = ROOT / "skills" / "attest" / "SKILL.md"
     link = installed_link()
     # **把入口软链临时指到当前仓库** —— agent 加载的就是当前仓库这份。
@@ -187,7 +194,7 @@ def main() -> int:
             print(f"    与基线相同：{desc == cur}")
             skill_md.write_text(write_description(original, desc),
                                 encoding="utf-8")
-            rounds = run_subset(args.subset, args.rounds, args.timeout,
+            rounds = run_subset(snap, args.rounds, args.timeout,
                                 args.max_turns)
             s = summarize(rounds, want)
             results[name] = {"description": desc, "summary": s}

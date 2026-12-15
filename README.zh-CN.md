@@ -227,7 +227,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.38
+      - uses: mcgrapeng/attest@v0.1.39
         with:
           module: src/auth
 ```
@@ -398,10 +398,10 @@ attest 跑的是仓库自己的 test 命令。
 
 ## 状态
 
-**在维护中，已发 `v0.1.38`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
+**在维护中，已发 `v0.1.39`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
-仓库里的每个数字都来自一条你能重跑的命令：**51 / 51** 回归套件、**13 / 13** 黄金 fixture、
+仓库里的每个数字都来自一条你能重跑的命令：**58 / 58** 回归套件、**13 / 13** 黄金 fixture、
 **9 / 9** 行为 eval、allowlist 之外 **0** 条安全发现。
 
 已知缺口，全文在 [CHANGELOG.md](CHANGELOG.md)。最要紧的三条：

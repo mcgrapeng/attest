@@ -5,6 +5,94 @@
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-12-15
+
+**一轮安全审查：12 个问题全部修完，每条都配了回归测试。**
+
+审查的是这个工具自己的信任边界 —— 它**执行目标仓库自己定义的脚本**是设计意图
+（`SECURITY.md` 已声明），真正的风险在**声明的边界之外**：三处「工具声称的边界」
+与「代码实际的边界」对不上。
+
+### P0：报告会把目标仓库的密钥原文写进 PR 评论
+
+`readiness` 把**失败用例的完整报错文本**放进报告的 `evidence`，而 GitHub Action
+默认（`comment: true`）把整份报告贴成 **PR 评论** —— 那是一个会被持久化、被 GitHub
+索引、可能公开的载体。目标仓库测试里写死的 `API_KEY` / 连接串 / `.env` 内容
+就这样以明文落进了公开评论（删评论也救不回，已被爬取）。
+
+新增叶子模块 `redact.py`，在**报告层**（detail + evidence 拼装处）把凭据形态换成
+`<redacted:kind>`：key / token / 连接串 / 私钥 / `password=` / `Bearer`，以及
+**名字里写着凭据字样的标识符**（断言消息里内插出来的裸值没有 `key=` 上下文，
+靠的是名字自己写着 SECRET）。
+
+脱敏放在报告层而**不是**采集层：`_failed_tests_detail` 的产物还要供
+`failure-diagnostics` 判定「失败信息有没有带上期望值与实际值」—— 那条靠
+expected/actual/got 这些词，在采集层脱敏会把判据本身改坏。
+
+**宁可漏脱，不可错脱**：高熵串兜底默认**关**（会吃掉普通长标识符与路径），
+`secret: pending` / `token: expected` 这类诊断用语原样保留。
+
+### P1：四处「实际边界」比「声称边界」宽
+
+| 问题 | 实际行为 | 修法 |
+| --- | --- | --- |
+| 模块路径能指向仓库外 | `readiness ../outside --repo repo` 会**读并分析**仓库外的文件；仓库内的**软链**指向仓库外时同样能读进来 | `discover_module` 加边界校验（复用 `req_plan._module_inside` 同一把尺子）+ 新增文件级边界 `_file_inside` |
+| 副本写入会**写穿**到仓库外 | `mutation_check._copy_repo` 传了 `symlinks=True` ⇒ 软链原样进副本 ⇒ 写回变异内容时**顺着软链改了仓库外的原始文件** | 复制时**解引用**软链 + 新增 `dep_links.safe_write_text`（写副本里文件的唯一入口，拒绝写软链） |
+| PR 评论的围栏可被目标仓库打破 | 报告里含 ``` ⇒ 固定围栏**提前闭合** ⇒ 后半份报告失去格式，且目标仓库能往评论里**注入任意 markdown** | 新增 `fence.py`：围栏长度按**内容里最长的反引号串**算；一份实现，job summary 与 PR 评论共用 |
+| `NODE_` 前缀白名单过宽 | `NODE_OPTIONS` 是**可执行代码的入口**（`--require <路径>` ⇒ 每个 node 子进程都加载那个文件）；且 `NODE_SECRET_TOKEN` 这类自造凭据也漏 | `NODE_` 改成**显式清单**（`NODE_ALLOW`）；`NODE_OPTIONS` 与 `NODE_TLS_REJECT_UNAUTHORIZED` 不放行；故障车道从父进程继承时剥掉 `--require`/`--import`/`--loader` |
+
+### P2：依赖浮动、输入进语法、路径跑出仓库
+
+· **CI 依赖钉版本** —— `pip install pytest` 每次拉最新版、`uses: @v4` 的 tag
+  **可被移动** ⇒ 每次 CI 都在跑上游最新的代码，而 CI 拿的是仓库写权限。
+  pip/npm 钉到具体版本（每个都核过 PyPI/npm 上存在），`uses:` 钉到 **40 位 SHA**
+  （对着 GitHub API 核过是当前 tag 的值）。
+· **Action 的输入只进数据，不进 shell 语法** —— GitHub 的表达式替换是**纯文本**
+  替换，随后由 bash 解析。`repo-path` 换成 `"; echo PWNED; #` ⇒ 渲染出来的脚本
+  是一条任意命令（实测跑出 `PWNED_INJECTION`）。所有输入改走 `env:` + 变量引用，
+  并加一道 `repo-path` 必须落在工作区内的边界检查。
+· **工具自己拼的输出路径不能跑出仓库** —— `req_plan.py new` 的默认输出路径由
+  **feature 名**拼出来（位置参数，可以带 `..`）⇒ 计划文件被写到仓库根之外。
+  新增 `req_plan.out_violation`（与 `pin_violation` 同一把尺子）。默认路径越界
+  **拒绝**；显式 `--out` 只**提示**（那是用户自己的选择）。
+
+### P2-4 的一处修正：原审查建议是错的
+
+审查建议「file 类故障的 target 必须落在仓库根内」。**核实后不成立**，三条反证：
+
+1. 文档里的示例就在仓库外（`F3 | file write_failed | /var/lib/app/state`）——
+   file target 指的是**被测应用运行时的写入路径**，本来就不在仓库里；
+2. 现有测试明确期望它**通过**校验；
+3. 注入补丁**只拦写、只抛 EIO，从不写任何东西** ⇒ 没有安全收益。
+
+真正要修的是另外两个：文件系统根 target（`/` 在前缀匹配下命中**每一个**绝对
+路径 ⇒ 整条车道变成「任何写都失败」）与**前缀不按路径边界**（`/var/lib/app`
+会匹配 `/var/lib/application/x`）。两个补丁的路径匹配都改成按路径边界。
+
+### P3：报告与审计行
+
+· **报告是空的** —— Action 之前只 `| tee "$REPORT"` 收 stdout，而错误信息走
+  stderr ⇒ 模块路径写错时（退出码 2）报告文件 **0 字节** ⇒ job summary 与 PR
+  评论都贴不出任何东西。改成收全部输出，仍为空时补一句说明。
+· **审计行印的不是会跑的那条命令** —— 审计行印 `package.json` 里的**原串**，
+  真正执行的是**拆分后的 argv**（env 前缀被剥掉、尾部通配被去掉）⇒
+  「执行前可以先看它要干什么」这句话是假的。新增 `readiness.effective_argv` ——
+  **一份实现**，审计行与三处真正的执行共用它。
+· **环境继承检查补 AST** —— `env=os.environ` 的 token 形态是 `env = os . environ`，
+  与 `**os.environ` **没有共同形态** ⇒ 正则原理上抓不到。加一套 AST 识别；
+  筛选式用法（`proc_env` 的逐键筛白名单、`readiness` 的筛 PG* 变量）不误报。
+
+### 回归套件
+
+**47 → 58**。新增 11 个套件，每条修复都有对应用例（含 PoC 复现）：
+
+`test_redact.py` · `test_repo_boundary.py` · `test_copy_write_safety.py` ·
+`test_fence.py` · `test_proc_env_allowlist.py` · `test_ci_pinning.py` ·
+`test_action_inputs.py` · `test_out_boundary.py` · `test_fault_target_scope.py` ·
+`test_audit_line.py` · `test_env_inheritance_check.py`
+
+黄金 fixture **13 / 13** 不变。
+
 ## [0.1.38] - 2026-12-15
 
 **触发率这个数之前测不准：修好测量工具后，同一份描述的召回从 0.5 变成 0.889。

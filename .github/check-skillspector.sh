@@ -33,8 +33,10 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 # 干净副本 = 会发布出去的那份（不含 .git / .claude / 字节码 / 本地运行态）
+# `.pi/` 与 `.omx/` 同类（agent 的机器本地运行态，不入库）—— 漏了它的话本地
+# 扫描会扫到自己的会话账本，把账本里的文字当成代码 finding（实测：TM1 误报 2 条）。
 (cd "$REPO_ROOT" && tar --exclude='__pycache__' --exclude='*.pyc' \
-    --exclude='.git' --exclude='.omx' --exclude='.claude' \
+    --exclude='.git' --exclude='.omx' --exclude='.claude' --exclude='.pi' \
     --exclude='.github/state' --exclude='dist' -cf - .) \
   | (cd "$WORK" && tar -xf -)
 

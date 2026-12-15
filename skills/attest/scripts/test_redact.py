@@ -173,6 +173,17 @@ def main() -> int:
     expect("expected 99 got" in redact.redact(f"expected 99 got {secret}"),
            "原始输出里的诊断文本原样保留")
 
+    print("\n调试 lane 输出：cmd= 那一行也要脱敏")
+    # 审计最后点到的残留：`b334ef9` 脱敏了相邻的 stdout=/stderr=，但 `cmd=`
+    # 那行没脱 —— 而它是 `package.json` 里的命令，**非 env 位置**也可能带凭据
+    # （`node --test --token sk-live-…`）⇒ 调试开关开着时它会进报告。
+    src = (HERE / "readiness.py").read_text(encoding="utf-8")
+    lane_block = src.split("ATTEST_DEBUG_LANE", 1)[-1][:1200]
+    expect("cmd={redact.redact(" in lane_block,
+           "cmd= 那一行过了 redact")
+    expect("cmd={c}" not in lane_block,
+           "没有裸的 cmd={c}（那行会印明文）")
+
     print()
     print("全部通过")
     return 0

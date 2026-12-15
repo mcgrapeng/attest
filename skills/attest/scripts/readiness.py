@@ -1130,7 +1130,10 @@ def run_coverage(m: Module, timeout: int = 120,
             import sys as _sys
             # 调试输出**也要脱敏** —— 它是测试进程的原始 stdout/stderr，
             # 而 stderr 会进报告文件（Action 的采集段收全部输出）。
-            print(f"[lane] cmd={c} cwd={m.workspace} rc={r.returncode}",
+            # `cmd=` 也要脱敏 —— 它是 `package.json` 里的命令，非 env 位置
+            # 也可能带凭据（`node --test --token sk-live-…`）。
+            print(f"[lane] cmd={redact.redact(' '.join(c))} "
+                  f"cwd={m.workspace} rc={r.returncode}",
                   file=_sys.stderr)
             print(f"[lane] stdout={redact.redact(r.stdout[:1200])!r}",
                   file=_sys.stderr)

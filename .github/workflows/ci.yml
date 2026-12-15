@@ -19,7 +19,7 @@ jobs:
     name: 分发卫生（无字节码）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: 仓库里不得有 __pycache__ / *.pyc
         run: |
           found="$(find . -path ./.git -prune -o \( -name '__pycache__' -o -name '*.pyc' \) -print)"
@@ -47,19 +47,24 @@ jobs:
           - node: '22'
             python: '3.13'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           node-version: '${{ matrix.node }}'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '${{ matrix.python }}'
       - name: 装测试依赖
-        run: python -m pip install --disable-pip-version-check pytest pytest-cov
+        # **版本钉死**（2026-12-15 安全审查 P2-1）：浮动版本 = 每次 CI 拉
+        # 最新版 —— 上游发版即供应链入口（CI 拿的是仓库的写权限）。
+        # 升级靠改这里一行（PR 里看得见），不靠「重跑一次 CI 就升级了」。
+        run: python -m pip install --disable-pip-version-check \
+          "pytest==9.0.2" "pytest-cov==7.0.0"
       # 只影响 fixture 车道：缺陷集 fixture 的判定点推导需要 TS 后端（L3）。
       # attest 运行时仍然不联网、不加依赖。
       - name: 装 TS 5.x（缺陷集 fixture 的 L3 后端）
-        run: npm install -g typescript@5
+        # 版本钉死（同上）。`@5` 是浮动 minor ⇒ 上游发版即入口。
+        run: npm install -g typescript@5.9.3
       - name: 跑全部回归脚本（任一失败即失败）
         run: |
           for t in skills/attest/scripts/test_*.py; do
@@ -80,11 +85,11 @@ jobs:
     name: 打包冒烟（装进临时目录跑一遍）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           node-version: '22'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.11'
       - name: new | check | readiness --json
@@ -132,14 +137,16 @@ jobs:
     name: SkillSpector 扫描（无未放行的 HIGH finding）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.11'
       - name: 装 SkillSpector
         # PyPI 上取不到时不阻塞发布（下面的扫描步骤会自己跳过并告警）。
+        # 版本钉死（同上那条 pip install）—— 扫描器版本变了扫描结果也会变，
+        # 而 allowlist 是按规则 id 匹配的（不依赖位置），但规则集本身会变。
         continue-on-error: true
-        run: python -m pip install --disable-pip-version-check skillspector
+        run: python -m pip install --disable-pip-version-check "skillspector==2.13.8"
       - name: 生产代码不得整份继承 os.environ
         # SkillSpector 的 E2（Env Variable Harvesting）是**规则级**放行的 ——
         # 规则太粗，会把所有 {**os.environ} 都算进来。真正的收口在代码里，

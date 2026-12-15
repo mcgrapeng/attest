@@ -88,9 +88,11 @@ runs:
           {
             echo "## attest"
             echo
-            echo '```'
-            cat "$REPORT"
-            echo '```'
+            # 围栏长度按**报告内容**算 —— 报告里带的是目标仓库的内容，
+            # 它可以含 ```（实测：断言消息里带围栏就会进报告）⇒ 固定三个
+            # 反引号的围栏会被提前闭合，后半份报告失去格式，且目标仓库
+            # 能借此往评论里注入 markdown。详见 skills/attest/scripts/fence.py。
+            python3 "$GITHUB_ACTION_PATH/skills/attest/scripts/fence.py" "$REPORT"
           } >> "$GITHUB_STEP_SUMMARY"
         fi
 
@@ -104,7 +106,13 @@ runs:
           const fs = require('fs');
           const report = fs.readFileSync(process.env.REPORT_PATH, 'utf8');
           const marker = '<!-- attest-report -->';
-          const body = `${marker}\n### attest\n\n\`\`\`\n${report}\n\`\`\`\n`;
+          // 围栏长度按**报告内容**算（同 job summary 那步）—— 报告里带的是
+          // 目标仓库的内容，它可以含 ``` ⇒ 固定围栏会被提前闭合。
+          // 同一份实现（fence.py）在两处用，避免口径漂。
+          const longest = (report.match(/`+/g) || []).reduce(
+            (n, s) => Math.max(n, s.length), 0);
+          const fence = '`'.repeat(Math.max(3, longest + 1));
+          const body = `${marker}\n### attest\n\n${fence}\n${report.replace(/\s+$/, '')}\n${fence}\n`;
 
           const { data: comments } = await github.rest.issues.listComments({
             owner: context.repo.owner,

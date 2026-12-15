@@ -100,9 +100,28 @@ runs:
         fi
 
         # 没有 set -e：要拿到退出码（0 / 1 / 2）自己决定要不要让 job 失败。
+        #
+        # **stderr 也要进报告** —— readiness 的错误信息走 stderr（例「模块不
+        # 存在」），而之前只 `| tee "$REPORT"` 收 stdout ⇒ 那种情况下报告文件
+        # 是**空的** ⇒ job summary 与 PR 评论都贴不出任何东西（实测：
+        # 模块路径写错时 REPORT 0 字节）。
+        #
+        # 先写文件再 cat 出来（不用进程替换 + tee）—— 进程替换的 tee 可能在
+        # 下一条命令执行时还没写完 ⇒ 「报告是不是空的」这个判断会读到一个
+        # 写了一半的文件。
         python "$GITHUB_ACTION_PATH/skills/attest/scripts/readiness.py" "${ARGS[@]}" \
-          | tee "$REPORT"
-        STATUS="${PIPESTATUS[0]}"
+          > "$REPORT" 2>&1
+        STATUS=$?
+        # 报告内容同时进步骤日志（人能在 Actions 页面直接看）
+        cat "$REPORT" >&2
+
+        # 报告文件可能还是空的（进程被杀等）⇒ 补一句说明，别让评论是空的
+        if [ ! -s "$REPORT" ]; then
+          {
+            echo "attest 没有产出报告（退出码 $STATUS）。"
+            echo "常见原因：模块路径不存在或不在仓库内（退出码 2）。"
+          } > "$REPORT"
+        fi
 
         {
           echo "exit_code=${STATUS}"

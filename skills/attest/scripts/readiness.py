@@ -2144,6 +2144,46 @@ def split_env_cmd(cmd: str) -> tuple[dict[str, str], list[str]]:
     return env, argv
 
 
+def effective_argv(cmd: str, *, strip_test_globs: bool = False
+                   ) -> tuple[dict[str, str], list[str]]:
+    """这条仓库脚本**实际**会用什么 argv ⇒ (env 覆盖, argv)。
+
+    **一份实现，两处用**：审计行（`--dry-run` 与正常模式的「将执行的仓库
+    脚本」）与真正执行（`run_gate` / `run_reconciler` / 基线对拍）共用它 ——
+    否则审计行印的与实际跑的不是同一条命令，「执行前先看它要干什么」这句话
+    就是假的（2026-12-15 安全审查 P3-2）。
+
+    两类脚本的 argv 算法不同（**这是既有行为，不是 bug**）：
+    · 闸门 / 真后端车道（`run_gate`）：`A=1 B=2 runner args` ⇒ env 前缀被
+      剥进 env，剩下的是 argv；
+    · 对账 / 基线对拍：shlex 拆开后**去掉尾部**的通配与测试文件参数
+      （`tsx scripts/reconcile.ts test/*.test.ts` ⇒ 只跑 `tsx scripts/reconcile.ts`）。
+
+    `strip_test_globs=True` 走后者那套。
+    """
+    import shlex
+    env: dict[str, str] = {}
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return {}, []
+    if strip_test_globs:
+        prefix = list(argv)
+        while prefix and ("*" in prefix[-1] or ".test." in prefix[-1]):
+            prefix.pop()
+        return {}, prefix
+    while argv:
+        tok = argv[0]
+        if "=" in tok and not tok.startswith("-") \
+                and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            k, v = tok.split("=", 1)
+            env[k] = v
+            argv.pop(0)
+            continue
+        break
+    return env, argv
+
+
 def _script_files(cmd: str) -> list[str]:
     """命令里引用的测试文件（用来判断这个脚本管不管这个模块）。"""
     import shlex
@@ -2391,7 +2431,8 @@ def _insert_coverage_flags(argv: list[str], flags: list[str]) -> list[str]:
 def run_gate(ws: Path, name: str, cmd: str, extra: list[str] | None = None,
              timeout: int = 900) -> tuple[int, str, dict[str, str]]:
     """跑仓库自己的脚本 ⇒ (退出码, 输出, 注入的环境)。"""
-    env_over, argv = split_env_cmd(cmd)
+    # argv 用**共享实现**（`effective_argv`）—— 审计行印的与这里跑的是同一条
+    env_over, argv = effective_argv(cmd)
     if extra:
         argv = _insert_coverage_flags(argv, extra)
     env = child_env(env_over)
@@ -2504,7 +2545,6 @@ def run_reconciler(m: Module, ws: Path, name: str, cmd: str,
     —— 之前写死中文「漂移」+「❌」，英文输出的对账脚本一律假绿。
     租户列的位置从表头认（认不到就退回第一列）。
     """
-    import shlex
     import tempfile
     drift_re = drift_re or DRIFT_RE
     header_re = header_re or HEADER_RE
@@ -2515,10 +2555,8 @@ def run_reconciler(m: Module, ws: Path, name: str, cmd: str,
     if bin_dir.is_dir():
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     # 用项目自己的 runner（路径别名要 tsx 才解析）—— 不改被调脚本的语义
-    parts = shlex.split(cmd)
-    prefix = parts
-    while prefix and ("*" in prefix[-1] or ".test." in prefix[-1]):
-        prefix.pop()
+    # argv 用**共享实现**（`effective_argv`）—— 审计行印的与这里跑的是同一条
+    _, prefix = effective_argv(cmd, strip_test_globs=True)
     try:
         r = subprocess.run(prefix, cwd=ws, capture_output=True, text=True,
                            encoding="utf-8", timeout=timeout, env=env)
@@ -2948,15 +2986,12 @@ def check_data_accuracy(m: Module, root: Path) -> Check:
                      "本模块没有基线对拍脚本（仓库里别的包的基线脚本不算数）",
                      fix="加一个：当前指标对拍已提交基线，低于阈值就红",
                      evidence_kind="untested")
-    import shlex
     fails: list[str] = []
     notes: list[str] = []
     skipped: list[str] = []
     for ws, name, cmd in cands:
-        parts = shlex.split(cmd)
-        prefix = parts
-        while prefix and ("*" in prefix[-1] or ".test." in prefix[-1]):
-            prefix.pop()
+        # argv 用**共享实现**（`effective_argv`）—— 审计行印的与这里跑的是同一条
+        _, prefix = effective_argv(cmd, strip_test_globs=True)
         env = child_env()
         bin_dir = ws / "node_modules" / ".bin"
         if bin_dir.is_dir():
@@ -4325,17 +4360,40 @@ def _test_lane_desc(m: Module) -> str:
         return ""
 
 
+def _effective_cmd_text(cmd: str, *, strip_test_globs: bool) -> str:
+    """把「实际执行的 argv」渲染成给人看的一行。
+
+    **审计行印的必须是这条**（2026-12-15 安全审查 P3-2）—— 之前印的是
+    `package.json` 里的**原串**，而真正执行的是拆分后的 argv（env 前缀被剥掉、
+    尾部通配被去掉、覆盖率参数被插入）⇒ 「执行前先看它要干什么」这句话是假的。
+
+    env 覆盖（`A=1` 那种）单独列出来 —— 它不进 argv，但确实会影响子进程。
+    """
+    env, argv = effective_argv(cmd, strip_test_globs=strip_test_globs)
+    parts = list(argv)
+    if env:
+        env_txt = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
+        parts = [env_txt, *parts]
+    return " ".join(parts)
+
+
 def _print_script_plan(gate_scripts, itest_scripts, reconcilers, baselines,
                         test_lane: str = "") -> None:
-    """列出工具将要执行哪些仓库脚本（--dry-run 用）。"""
-    groups = (("覆盖率闸门", gate_scripts), ("真后端车道", itest_scripts),
-              ("跨存储对账", reconcilers), ("基线对拍", baselines))
+    """列出工具将要执行哪些仓库脚本（--dry-run 用）。
+
+    印的是**实际执行的 argv**（`_effective_cmd_text`），不是 `package.json`
+    里的原串 —— 审计行与真正跑的命令必须一致。
+    """
+    groups = (("覆盖率闸门", gate_scripts, False),
+              ("真后端车道", itest_scripts, False),
+              ("跨存储对账", reconcilers, True),
+              ("基线对拍", baselines, True))
     any_script = False
-    for label, scripts in groups:
+    for label, scripts, strip_globs in groups:
         for ws, name, cmd in scripts:
             any_script = True
             print(f"  [{label}] {name}（工作目录 {ws}）")
-            print(f"      $ {cmd}")
+            print(f"      $ {_effective_cmd_text(cmd, strip_test_globs=strip_globs)}")
     if test_lane:
         any_script = True
         print("  [测试车道] 仓库自己的 test 命令（逐个测试文件跑）")
@@ -4350,15 +4408,20 @@ def _echo_script_plan(m: Module, gate_scripts, itest_scripts, reconcilers,
 
     含**仓库自己的 test 命令** —— 工具跑得最多的一层，不能不在审计行里。
 
+    印的是**实际执行的 argv**（`_effective_cmd_text`）—— 审计行与真正跑的
+    命令必须一致（2026-12-15 安全审查 P3-2）。
+
     `--json` 时走 **stderr**：stdout 必须是干净的 JSON，否则消费方解析不了。
     """
     parts = []
-    for label, scripts in (("覆盖率闸门", gate_scripts),
-                           ("真后端车道", itest_scripts),
-                           ("跨存储对账", reconcilers),
-                           ("基线对拍", baselines)):
+    for label, scripts, strip_globs in (
+            ("覆盖率闸门", gate_scripts, False),
+            ("真后端车道", itest_scripts, False),
+            ("跨存储对账", reconcilers, True),
+            ("基线对拍", baselines, True)):
         for ws, name, cmd in scripts:
-            parts.append(f"{label} {name}（$ {cmd}）")
+            txt = _effective_cmd_text(cmd, strip_test_globs=strip_globs)
+            parts.append(f"{label} {name}（$ {txt}）")
     test_lane = _test_lane_desc(m)
     if test_lane:
         parts.append(f"测试车道（逐个测试文件跑 $ {test_lane} <测试文件>）")

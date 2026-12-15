@@ -44,6 +44,14 @@ runs:
       env:
         ATTEST_MODULE: ${{ inputs.module }}
         ATTEST_PLAN: ${{ inputs.plan }}
+        # **所有输入都走 env: + 变量引用** —— GitHub 的表达式替换是
+        # **纯文本**替换，随后由 bash 解析。裸替换进脚本（`${{ inputs.x }}`
+        # 直接出现在 run 块里）时，一个 `"` 就能闭合引号：
+        #   REPO="$GITHUB_WORKSPACE/${{ inputs.repo-path }}"
+        # 换成 `"; echo PWNED; #` 就变成了一条任意命令。
+        # 走 env: 之后，值只作为**数据**进 bash，不进语法。
+        ATTEST_REPO_PATH: ${{ inputs.repo-path }}
+        ATTEST_STRICT: ${{ inputs.strict }}
       run: |
         # GitHub 的默认 shell 带 -e（bash --noprofile --norc -e -o pipefail）：
         # readiness.py 在有阻塞项时退出 1 ⇒ 管道在 -e 下会**直接中断整个步骤**，
@@ -51,8 +59,40 @@ runs:
         # 显式 set +e：退出码我们自己判（blocking / strict 两种策略）。
         set +e
         set -uo pipefail
-        REPO="$GITHUB_WORKSPACE/${{ inputs.repo-path }}"
+        REPO="$GITHUB_WORKSPACE/$ATTEST_REPO_PATH"
         REPORT="$RUNNER_TEMP/attest-report.txt"
+
+        # **仓库根必须在工作区里** —— `repo-path` 是 workflow 里的输入，
+        # `../../..` 能指到工作区之外（那边可能有别的东西）。
+        #
+        # 比的是**规范化之后**的路径 —— 光比字符串前缀不行：
+        # `/ws/../outside` 的前缀是 `/ws/`，但它其实在工作区外。
+        #
+        # 规范化用 python（**不依赖 realpath -m** —— macOS 的 realpath 没有
+        # -m，GitHub runner 是 Linux 但本地跑也要能用）：
+        # `os.path.realpath` 对**不存在的路径**也照样规范化（不要求存在）。
+        REPO_ABS="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$REPO" 2>/dev/null || echo "$REPO")"
+        WS_ABS="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$GITHUB_WORKSPACE" 2>/dev/null || echo "$GITHUB_WORKSPACE")"
+        case "$REPO_ABS" in
+          "$WS_ABS") ;;                       # 工作区本身：行
+          "$WS_ABS"/*) ;;                     # 工作区里面：行
+          *)
+            echo "::error::repo-path escapes the workspace: $ATTEST_REPO_PATH"
+            exit 2
+            ;;
+        esac
+        # **给命令用的路径用原始的**（`$GITHUB_WORKSPACE/$ATTEST_REPO_PATH`）——
+        # 规范化后的路径在 macOS 上会把 `/var/folders/…` 变成
+        # `/private/var/folders/…`，那是同一个目录，但报告里的路径会变得
+        # 人看不懂。规范化后的路径**只**用来做边界比对。
+        #
+        # 存在性也查原始路径：macOS 上 `/var` 是 `/private/var` 的软链 ⇒
+        # 规范化后的路径在 `-d` 下可能不存在 ⇒ 好的路径也会被误拒。
+        if [ ! -d "$GITHUB_WORKSPACE/$ATTEST_REPO_PATH" ]; then
+          echo "::error::repo-path is not a directory: $ATTEST_REPO_PATH"
+          exit 2
+        fi
+        REPO="$GITHUB_WORKSPACE/$ATTEST_REPO_PATH"
 
         ARGS=("$ATTEST_MODULE" --repo "$REPO")
         if [ -n "$ATTEST_PLAN" ]; then
@@ -74,7 +114,7 @@ runs:
           2) echo "::error::attest could not recognise the module — see the report above"; exit 2 ;;
         esac
 
-        if [ "$STATUS" = "1" ] && [ "${{ inputs.strict }}" = "true" ]; then
+        if [ "$STATUS" = "1" ] && [ "$ATTEST_STRICT" = "true" ]; then
           echo "::error::attest reported blocking items (strict mode)"
           exit 1
         fi

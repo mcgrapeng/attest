@@ -4357,15 +4357,19 @@ def _test_lane_desc(m: Module) -> str:
 
     这是工具跑得最多的一层，之前不在审计行里 ⇒ 「跑之前先看它要干什么」
     漏掉了最大的一块。
+
+    **要脱敏** —— 命令串来自目标仓库的 `package.json`，而仓库可能把凭据
+    写在 env 前缀里（`"test": "API_KEY=sk-live-… node --test"`）⇒ 审计行
+    会把它原样印进报告。
     """
     try:
         if m.lang == "py":
             exe, tests = python_test_cmd(m, m.root)
             if not exe:
                 return ""
-            return f"{exe} {' '.join(tests or ['.'])}"
+            return redact.redact(f"{exe} {' '.join(tests or ['.'])}")
         prefix, _name = project_test_cmd(m)
-        return " ".join(prefix)
+        return redact.redact(" ".join(prefix))
     except Exception:
         return ""
 
@@ -4378,13 +4382,17 @@ def _effective_cmd_text(cmd: str, *, strip_test_globs: bool) -> str:
     尾部通配被去掉、覆盖率参数被插入）⇒ 「执行前先看它要干什么」这句话是假的。
 
     env 覆盖（`A=1` 那种）单独列出来 —— 它不进 argv，但确实会影响子进程。
+
+    **要脱敏** —— 命令串来自目标仓库的 `package.json`，仓库可能把凭据写在
+    env 前缀里（`"test": "API_KEY=sk-live-… node --test"`）⇒ 审计行会把它
+    原样印进报告。
     """
     env, argv = effective_argv(cmd, strip_test_globs=strip_test_globs)
     parts = list(argv)
     if env:
         env_txt = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
         parts = [env_txt, *parts]
-    return " ".join(parts)
+    return redact.redact(" ".join(parts))
 
 
 def _print_script_plan(gate_scripts, itest_scripts, reconcilers, baselines,

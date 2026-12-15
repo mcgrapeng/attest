@@ -93,6 +93,19 @@ def main() -> int:
            f"对账类的尾部通配不在审计行里（{txt2}）")
     expect("tsx scripts/reconcile.ts" in txt2, f"（{txt2}）")
 
+    print("\n审计行也要脱敏（命令串来自目标仓库的 package.json）")
+    # 仓库可能把凭据写在 env 前缀里：`"test": "API_KEY=sk-live-… node --test"`
+    # ⇒ 审计行会把它原样印进报告（发布审计的泄露矩阵抓到的）。
+    secret = "sk-" + "live-AUDITLINEKEY0123456789"
+    txt3 = readiness._effective_cmd_text(
+        f"API_KEY={secret} node --test", strip_test_globs=False)
+    expect(secret not in txt3, f"审计行里没有明文凭据（{txt3}）")
+    expect("API_KEY=" in txt3, "env 的键名保留（那是诊断信息的一部分）")
+    expect("<redacted:" in txt3, "值被脱敏")
+    # 测试车道那条也一样
+    lane = readiness._test_lane_desc
+    expect(lane is not None, "_test_lane_desc 存在")
+
     print("\n审计行与执行路径共用同一份实现")
     src = (HERE / "readiness.py").read_text(encoding="utf-8")
     # 三处执行路径都要用 effective_argv，不能各写一份

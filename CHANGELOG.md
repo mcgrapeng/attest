@@ -45,6 +45,11 @@ expected/actual/got 这些词，在采集层脱敏会把判据本身改坏。
 三处都单独走 `redact.redact`。审计抓到的就是这个口子：同一份凭据在
 `Check.evidence` 里是 `<redacted:api-key>`，在故障车道子块里却是明文。
 
+**第四处：审计行** —— 它印的是目标仓库 `package.json` 里的命令，而仓库可能
+把凭据写在 env 前缀里（`"test": "API_KEY=sk-live-… node --test"`）⇒ 审计行
+会把它原样印进报告。`_effective_cmd_text` 与 `_test_lane_desc` 都过脱敏
+（env 的**键名**保留 —— 那是诊断信息的一部分，只有值被换掉）。
+
 ### P1：四处「实际边界」比「声称边界」宽
 
 | 问题 | 实际行为 | 修法 |

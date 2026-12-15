@@ -571,13 +571,31 @@ function pathHit(p, spec) {
   if (LOGGING) return false;
   const s = pathOf(p);
   if (s === '') return false;
-  if (s.startsWith(spec.target)) return true;
+  if (underRoot(s, spec.target)) return true;
   // 第二道比对走 realpath（与 Python 补丁同规则）：macOS 上 `/var` → `/private/var`，
   // 宿主给的路径与 target 可能差一层；不补这一道的话这条 file 故障会**静默不注入**。
-  // 仍是前缀比对，不误伤别处的写。
+  // 仍是路径边界比对，不误伤别处的写。
   if (!spec.real) return false;
   const rs = realOf(s);
-  return rs !== '' && rs.startsWith(spec.real);
+  return rs !== '' && underRoot(rs, spec.real);
+}
+
+/**
+ * `s` 在 `root` 之下吗（**含 root 本身**）—— 按**路径边界**判，不是裸前缀。
+ *
+ * 为什么不用 `s.startsWith(root)`：裸前缀会把 `/var/lib/application/x`
+ * 判成在 `/var/lib/app` 之下（`'/var/lib/application/x'.startsWith('/var/lib/app')`
+ * 为真）⇒ 故障打在了**别的目录**上。路径边界的口径是：要么完全相等，
+ * 要么落在 `root + '/'` 之下。
+ *
+ * `root` 带不带尾斜杠都认（计划里两种写法都有：`/var/lib/app/state` 与
+ * `/var/lib/app/state/`）—— 尾斜杠只影响「等于」那一种情况。
+ */
+function underRoot(s, root) {
+  if (!s || !root) return false;
+  if (s === root) return true;
+  const r = root.endsWith('/') ? root : root + '/';
+  return s.startsWith(r);
 }
 
 function installFile() {

@@ -519,17 +519,34 @@ def _path_of(p) -> str:
 
 
 def _path_hit(path: str, spec: dict) -> bool:
-    """路径前缀匹配。
+    """路径**边界**匹配（不是裸前缀）。
 
     第二道比对走 realpath：macOS 上 `/var` → `/private/var`，宿主给的路径与
     `os.write` 从 fd 反解出来的路径可能差一层；不补这一道的话 `os.write` 那条路
-    会静默不注入。仍然是前缀匹配，不会误伤别处的写。
+    会静默不注入。
+
+    **按路径边界判，不是裸前缀**：裸前缀会把 `/var/lib/application/x` 判成
+    在 `/var/lib/app` 之下（`startswith` 为真）⇒ 故障打在了**别的目录**上。
+    口径：要么完全相等，要么落在 `root + '/'` 之下。
     """
     if not path:
         return False
-    if path.startswith(spec["target"]):
+    if _under_root(path, spec["target"]):
         return True
-    return _realpath(path).startswith(spec["real"])
+    return _under_root(_realpath(path), spec["real"])
+
+
+def _under_root(s: str, root: str) -> bool:
+    """`s` 在 `root` 之下吗（含 root 本身）—— 按**路径边界**判。
+
+    `root` 带不带尾斜杠都认（计划里两种写法都有）。
+    """
+    if not s or not root:
+        return False
+    if s == root:
+        return True
+    r = root if root.endswith("/") else root + "/"
+    return s.startswith(r)
 
 
 def _is_write_mode(mode) -> bool:

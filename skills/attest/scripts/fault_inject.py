@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -118,6 +119,11 @@ def validate_target(kind: str, target: str) -> str | None:
     if kind == "file":
         if not target.startswith("/"):
             return "target 不是绝对路径"
+        # **文件系统根要报红** —— 前缀匹配下 `/` 命中**每一个**绝对路径
+        # （`/etc/passwd`.startswith("/") 为真）⇒ 整条故障车道变成
+        # 「任何写都失败」，判据全部失真。`//`、`/.` 规范化后也是根。
+        if not os.path.normpath(target).rstrip("/"):
+            return "target 是文件系统根（会匹配每一个绝对路径）"
         return None
     if kind == "http":
         if not _HOST_RE.fullmatch(target) or "." not in target:

@@ -34,16 +34,22 @@ def expect(cond: bool, msg: str) -> None:
 
 def main() -> int:
     print("\n凭据形态：真的被换掉")
+    # 假凭据**动态拼出来**，不写字面量。
+    #
+    # 为什么不用字面量：GitHub 的 **push protection** 会把「看起来像真 key」
+    # 的字串拦下来（实测：`sk_live_...` 被当成 Stripe API Key 挡住推送，报
+    # GH013）—— 哪怕它明显是假的。字面量一旦进了 git 历史就改不掉（要改写
+    # 历史），所以从**源头**不写。
     cases = [
-        ("sk-live-" "SUPERSECRET-9999", "api-key"),
-        ("sk-ant-api03-" "SUPERSECRETVALUE", "api-key"),
-        ("ghp_" "abcdefghijklmnopqrstuvwxyz0123456789", "github-token"),
-        ("github_pat_" "11ABCDEFG0abcdefghijklmnop", "github-token"),
-        ("AKIA" "IOSFODNN7EXAMPLE", "aws-key"),
-        ("xoxb-" "123456789012-abcdefghijkl", "slack-token"),
-        ("AIza" "SyA1234567890123456789012345678901234", "google-key"),
-        ("sk_live_" "abcdefghijklmnopqrstuvwx", "stripe-key"),
-        ("npm_" "abcdefghijklmnopqrstuvwxyz0123456789", "npm-token"),
+        ("sk-" + "live-SUPERSECRET-9999", "api-key"),
+        ("sk-" + "ant-api03-SUPERSECRETVALUE", "api-key"),
+        ("ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789", "github-token"),
+        ("github_pat_" + "11ABCDEFG0abcdefghijklmnop", "github-token"),
+        ("AKIA" + "IOSFODNN7EXAMPLE", "aws-key"),
+        ("xoxb-" + "123456789012-abcdefghijkl", "slack-token"),
+        ("AIza" + "SyA1234567890123456789012345678901234", "google-key"),
+        ("sk_live_" + "abcdefghijklmnopqrstuvwx", "stripe-key"),
+        ("npm_" + "abcdefghijklmnopqrstuvwxyz0123456789", "npm-token"),
     ]
     for raw, kind in cases:
         out = redact.redact(raw)

@@ -30,6 +30,7 @@ from req_plan import (  # noqa: E402
     Plan,
     _RESIDUAL_COLUMN_RE,
     _fault_section_lines,
+    _module_inside,
     _vague_waiver,
     _waiver_for,
     case_matches,
@@ -252,6 +253,10 @@ def repo_level_tests(root: Path, m: Module,
     for d in (extra_dirs or []):
         p = Path(d)
         p = p if p.is_absolute() else (root / p)
+        # `--test-dir` 是命令行输入 —— 绝对路径与软链都能指到仓库外。
+        # 仓库外的东西不当作「这个模块的测试」。
+        if not _file_inside(root, p):
+            continue
         dirs.append(p)
         explicit.add(p)
     dirs += [root / d for d in REPO_TEST_DIRS]
@@ -265,6 +270,8 @@ def repo_level_tests(root: Path, m: Module,
         for p in sorted(d.rglob("*")):
             if not p.is_file() or p in seen:
                 continue
+            if not _file_inside(root, p):
+                continue          # 软链指向仓库外 ⇒ 不算本仓库的测试
             if not _looks_like_test_file(p, p.relative_to(d)):
                 continue
             seen.add(p)
@@ -323,13 +330,48 @@ def _import_specs(text: str, suffix: str) -> set[str]:
     return out
 
 
+def _file_inside(root: Path, path: Path) -> bool:
+    """这个文件（解完软链）是不是落在仓库根内。
+
+    模块目录在仓库内**不够** —— 目录里可能有指向仓库外的软链。
+    实测（2026-12-15）：仓库内的 `src/leak.ts` 软链到仓库外的 .ts 文件，
+    报告里出现了那个文件的导出符号 —— 仓库外的内容漏进了报告。
+    """
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def discover_module(root: Path, modpath: str,
                     test_dirs: list[str] | None = None) -> Module:
     m = Module(root=root, path=modpath, base=root / modpath)
+    # **模块路径必须在仓库根内** —— `..`、绝对路径、软链逃逸都要挡住。
+    #
+    # 为什么这条边界重要：模块路径是**命令行输入**（`readiness.py <module>`），
+    # 也是 GitHub Action 的 `module` 输入。不挡的话：
+    #   · `readiness.py ../outside --repo repo` 会**读并分析**仓库外的文件，
+    #     报告里出现仓库外的内容；
+    #   · 软链指向仓库外的源码同样能被读进来（实测：仓库内软链 → 仓库外
+    #     的 .ts 文件，报告里出现了它的导出符号）。
+    #
+    # 口径与 `req_plan._module_inside` 同一把尺子（那边管的是计划里的模块
+    # 列表）—— 两边各写一套就会出现「一边说行、一边说不行」的分歧。
+    if not _module_inside(root, modpath):
+        # 不抛异常：把 base 指到一个不存在的路径 ⇒ 下面的 `m.base.exists()`
+        # 分支自然接住，报「模块不存在」并退出码 2。
+        m.base = root / "__attest_out_of_bounds_module__"
+        return m
     if not m.base.exists():
         return m
     files = [m.base] if m.base.is_file() else list(_walk(m.base, CODE_EXT))
     for p in files:
+        # **单个文件也要在仓库根内** —— 模块目录本身在仓库内不够：目录里
+        # 可能有指向仓库外的**软链**（实测：仓库内软链 → 仓库外的 .ts 文件，
+        # 报告里出现了它的导出符号）。软链目标在仓库外 ⇒ 不当作源码。
+        if not _file_inside(root, p):
+            continue
         rel = str(p.relative_to(root))
         if p.suffix == ".pyi":
             continue          # 类型存根（protobuf 生成的）不是逻辑
@@ -5113,6 +5155,11 @@ def run_readiness(args) -> int:
     root = Path(args.repo).resolve()
     m = discover_module(root, args.module, getattr(args, "test_dir", None))
     if not m.base.exists():
+        if m.base.name == "__attest_out_of_bounds_module__":
+            # 越界要与「路径写错」分开说 —— 前者是**安全边界**，得让人知道
+            print(f"模块路径越界: {args.module!r} 落在仓库根之外"
+                  f"（{root}）—— 只接受仓库内的相对路径。", file=sys.stderr)
+            return 2
         print(f"模块不存在: {m.base}", file=sys.stderr)
         return 2
 

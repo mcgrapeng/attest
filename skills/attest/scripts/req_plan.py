@@ -2802,6 +2802,34 @@ def pin_violation(repo_root: Path, fpath: str) -> str:
     return ""
 
 
+def out_violation(repo_root: Path, out: Path) -> str:
+    """**默认输出路径**是不是越界 —— 写入面（`new` / `baseline` / `reconcile`）的边界。
+
+    返回空串表示没问题；否则返回越界理由。
+
+    为什么要有（2026-12-15 安全审查 P2-3）：`new` 的默认输出路径由
+    **feature 名**拼出来（`docs/<feature>-test-plan.md`），而 feature 名是
+    位置参数 —— 可以带 `..`。实测：`new "../../../tmp/PWNED_ESCAPE"` 把
+    计划文件写到了**仓库根之外**。
+
+    这条边界与 `pin_violation`（读取面）同口径：规范化（解符号链接）后
+    必须落在仓库根之内。
+
+    **只管默认路径，不管显式的 `--out`** —— `--out` 是用户自己指定的
+    目标位置（可能就在仓库外，比如写到别的工作区），那是**他的选择**；
+    要拦的是「工具自己拼出来的路径」跑出了仓库。显式 `--out` 越界时
+    只**提示**，不拒绝（现有用法有写到仓库外的，见 test_req_plan_r15）。
+    """
+    try:
+        root = repo_root.resolve()
+        resolved = out.resolve()
+    except OSError:
+        return "路径无法解析"
+    if not resolved.is_relative_to(root):
+        return f"规范化后落在仓库根之外（{resolved}）"
+    return ""
+
+
 def _safe_target(out_dir: Path, repo_root: Path, fpath: str) -> tuple[Path | None, str]:
     """把钉里的文件路径规范化，校验它不会写到边界之外。
 
@@ -3338,6 +3366,11 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             "  },"
         )
     out = Path(args.out) if args.out else root / "scripts" / "baseline-memory.ts"
+    reason = out_violation(root, out)
+    if reason and not args.out:
+        print(f"输出路径越界: {reason}\n"
+              "（只写仓库内的文件）", file=sys.stderr)
+        return 1
     if out.exists() and not args.force:
         print(f"文件已存在，不覆盖: {out}\n"
               "（要覆盖加 --force；想保留就换 --out 路径）", file=sys.stderr)
@@ -3388,6 +3421,11 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
             "  },"
         )
     out = Path(args.out) if args.out else root / "scripts" / "reconcile-memory.ts"
+    reason = out_violation(root, out)
+    if reason and not args.out:
+        print(f"输出路径越界: {reason}\n"
+              "（只写仓库内的文件）", file=sys.stderr)
+        return 1
     if out.exists() and not args.force:
         print(f"文件已存在，不覆盖: {out}\n"
               "（要覆盖加 --force；想保留就换 --out 路径）", file=sys.stderr)
@@ -3771,6 +3809,21 @@ def cmd_new(args: argparse.Namespace) -> int:
                         "或者用了别的存储形态）")
 
     out = Path(args.out) if args.out else root / "docs" / f"{feature}-test-plan.md"
+    # **默认输出路径必须在仓库根内** —— feature 名是位置参数，可以带 `..`。
+    # 实测：`new "../../../tmp/PWNED_ESCAPE"` 把计划文件写到了仓库根之外。
+    #
+    # 显式 `--out` 只**提示**不拒绝 —— 那是用户自己指定的位置（见
+    # `out_violation` 的说明）。
+    reason = out_violation(root, out)
+    if reason:
+        if args.out:
+            print(f"提示：输出路径落在仓库根之外（{reason}）",
+                  file=sys.stderr)
+        else:
+            print(f"输出路径越界: {reason}\n"
+                  f"（只写仓库内的文件；feature 名不要带 `..`）",
+                  file=sys.stderr)
+            return 1
     if out.exists() and not args.force:
         print(f"计划已存在，不覆盖: {out}\n"
               f"（要覆盖加 --force；想保留就换 --out 路径）", file=sys.stderr)

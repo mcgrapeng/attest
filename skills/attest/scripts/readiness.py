@@ -1128,10 +1128,14 @@ def run_coverage(m: Module, timeout: int = 120,
             return t, "", f"{t.name}: 项目的测试命令跑不起来（{e.filename}）", 127
         if os.environ.get("ATTEST_DEBUG_LANE"):
             import sys as _sys
+            # 调试输出**也要脱敏** —— 它是测试进程的原始 stdout/stderr，
+            # 而 stderr 会进报告文件（Action 的采集段收全部输出）。
             print(f"[lane] cmd={c} cwd={m.workspace} rc={r.returncode}",
                   file=_sys.stderr)
-            print(f"[lane] stdout={r.stdout[:1200]!r}", file=_sys.stderr)
-            print(f"[lane] stderr={r.stderr[:1200]!r}", file=_sys.stderr)
+            print(f"[lane] stdout={redact.redact(r.stdout[:1200])!r}",
+                  file=_sys.stderr)
+            print(f"[lane] stderr={redact.redact(r.stderr[:1200])!r}",
+                  file=_sys.stderr)
         return t, r.stdout + r.stderr, "", r.returncode
 
     jobs = max(1, min(8, (os.cpu_count() or 2)))
@@ -2024,16 +2028,22 @@ def _fault_report_section(lane: FaultLaneResult | None) -> None:
     print("── 故障注入（一次只注入一个故障点） " + "─" * 14)
     # `baseline_detail` 自己就以「基线（无注入）：」开头（run_fault_lane 构造的）——
     # 这里不能再前置一次，否则真实输出是「基线（无注入）：基线（无注入）：…」。
-    print(f"  {lane.baseline_detail}")
+    #
+    # **这里也要脱敏** —— `baseline_detail` 内嵌了原始失败文本（`run_fault_lane`
+    # 把失败用例拼进去），而故障车道是一等公民模式（SKILL.md / commands.md 都
+    # 写了）⇒ 它的报告就是用户会贴进 PR 的那份。审计员抓到的就是这个口子：
+    # 同一份凭据在 `Check.evidence` 里是 `<redacted:api-key>`，在这个子块里
+    # 却是明文。
+    print(f"  {redact.redact(lane.baseline_detail)}")
     for r in lane.runs:
         print(f"  · {r.fault_id} — 注入：{'生效' if r.injected else '未生效'}"
               f"｜测试：{'仍绿' if r.green else '变红'}"
               f"｜断言标记：{'有' if r.asserted else '无'}"
               f"｜注入方式：{INJECTION_METHOD_NOTE}")
         if r.unsupported_reason:
-            print(f"      unsupported：{r.unsupported_reason}")
+            print(f"      unsupported：{redact.redact(r.unsupported_reason)}")
         if r.error_message:
-            print(f"      补丁 error：{r.error_message}")
+            print(f"      补丁 error：{redact.redact(r.error_message)}")
     print()
 
 
@@ -5343,7 +5353,10 @@ def run_readiness(args) -> int:
     _prefix, script_name = project_test_cmd(m)
     runner_note = f"（用项目自己的 {script_name} 命令）"
     if args.verbose and raw:
-        print(raw[-3000:], file=sys.stderr)
+        # **原始输出也要脱敏** —— 它是测试进程的 stdout/stderr，里面可能有
+        # 目标仓库写死的凭据；而报告会被贴成 PR 评论（P3-1 之后 stderr 也进
+        # 报告文件了）⇒ 不脱敏就是一条新的泄露路径。
+        print(redact.redact(raw[-3000:]), file=sys.stderr)
 
     tests_found = bool(m.tests or m.itests)
     tests_ran = _tests_ran(m, gate_scripts, raw, cov, failed, itest_notes)

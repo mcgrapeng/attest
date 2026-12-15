@@ -5,7 +5,7 @@
 **会被持久化、被 GitHub 索引、可能公开**的载体。目标仓库测试里写死的
 `API_KEY` / 连接串 / `.env` 内容就这样以明文落进了公开评论。
 
-**这条要钉住三件事**：
+**这条要钉住四件事**：
 
 1. **凭据形态真的被换掉** —— key / token / 连接串 / 私钥 / `password=`。
 2. **判据没被改坏** —— `failure-diagnostics` 靠「期望值与实际值」判定，
@@ -13,10 +13,17 @@
    脱敏**只碰凭据形态**，这些词原样保留。
 3. **不误伤普通诊断文本** —— `expected 99 got 1` 这种必须原样保留。
    宁可漏脱，不可错脱（错脱会把报告变得没法读）。
+4. **报告的每一条输出路径都过脱敏** —— 不只是 `Check.detail` /
+   `Check.evidence`：故障车道的子块、`--verbose` 的原始输出、调试 lane 输出
+   都是**直接 print** 的，不经判据对象 ⇒ 它们也得单独脱敏。
+   （这是 2026-12-15 发布审计抓出来的遗漏：同一份凭据在 `Check.evidence` 里
+   是 `<redacted:api-key>`，在故障车道子块里却是明文。）
 """
 from __future__ import annotations
 
+import io
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -134,6 +141,37 @@ def main() -> int:
     token = "aB3xY9zQ1wE5rT7uI0oP2sD4fG6hJ8kL"   # 真的高熵 token
     out = redact.redact(token, high_entropy=True)
     expect(token not in out, "开了高熵脱敏后高熵 token 会被换掉")
+
+    print("\n故障车道子块：直接 print 的那条路径也要脱敏")
+    # 审计抓到的遗漏：`baseline_detail` 内嵌原始失败文本，而故障车道子块是
+    # **直接 print** 的（不经判据对象）⇒ 同一份凭据在 Check 里被脱敏，
+    # 在这里却是明文。故障车道是一等公民模式 ⇒ 它的报告就是用户会贴进 PR 的那份。
+    secret = "sk-" + "live-FAULTLANEKEY0123456789"
+    run = readiness.FaultRun(
+        fault_id="F1", injected=False, green=False, asserted=False,
+        unsupported_reason=f"拦不到依赖 {secret}",
+        error_message=f"补丁 error {secret}",
+        detail=f"失败用例：expected 99 got {secret}")
+    lane = readiness.FaultLaneResult(
+        baseline_green=False,
+        baseline_detail=f"基线（无注入）：`node --test` 退出码 1；失败用例："
+                        f"expected 99 got {secret}",
+        runs=[run])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        readiness._fault_report_section(lane)
+    out = buf.getvalue()
+    expect(secret not in out, "故障车道子块里没有明文凭据")
+    expect(out.count("<redacted:") >= 3,
+           f"三处都脱敏了（基线 + unsupported + error，实际 {out.count('<redacted:')} 处）")
+    expect("expected 99 got" in out, "诊断文本原样保留")
+
+    print("\n--verbose 的原始输出：也要脱敏")
+    # stderr 现在也进报告文件（P3-1 之后）⇒ 原始 stdout/stderr 是泄露面。
+    expect(secret not in redact.redact(f"expected 99 got {secret}"),
+           "原始输出里的凭据被脱敏")
+    expect("expected 99 got" in redact.redact(f"expected 99 got {secret}"),
+           "原始输出里的诊断文本原样保留")
 
     print()
     print("全部通过")

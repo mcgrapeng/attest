@@ -32,6 +32,19 @@ expected/actual/got 这些词，在采集层脱敏会把判据本身改坏。
 **宁可漏脱，不可错脱**：高熵串兜底默认**关**（会吃掉普通长标识符与路径），
 `secret: pending` / `token: expected` 这类诊断用语原样保留。
 
+**报告的每一条输出路径都过脱敏**（发布审计补上的）—— 上面那段只管
+`Check.detail` / `Check.evidence`，但报告里还有**直接 print** 的路径：
+
+· **故障车道子块** —— `baseline_detail` 内嵌原始失败文本，而故障车道是
+  一等公民模式（SKILL.md / commands.md 都写了）⇒ 它的报告就是用户会贴进
+  PR 的那份；
+· **`--verbose` 的原始输出** —— 它是测试进程的 stdout/stderr，而
+  P3-1 之后 stderr 也进报告文件了；
+· **调试 lane 输出**（`ATTEST_DEBUG_LANE`）—— 同上。
+
+三处都单独走 `redact.redact`。审计抓到的就是这个口子：同一份凭据在
+`Check.evidence` 里是 `<redacted:api-key>`，在故障车道子块里却是明文。
+
 ### P1：四处「实际边界」比「声称边界」宽
 
 | 问题 | 实际行为 | 修法 |

@@ -1275,6 +1275,45 @@ def _fault_lane_env(ws: Path, extra: dict[str, str] | None = None
     return env
 
 
+def _node_options_without_code_loaders() -> str:
+    """本进程的 `NODE_OPTIONS`，但**剥掉加载代码的参数**。
+
+    2026-12-15 安全审查 P1-4：`NODE_OPTIONS` 里的 `--require <path>` /
+    `--import <path>` / `--loader <module>` 是**可执行代码的入口** ——
+    node 会把它们当模块加载。若它们从父进程一路传到目标仓库的测试进程，
+    那个文件就在 CI 权限下被执行了。
+
+    所以：**只保留不加载代码的运行时参数**（--max-old-space-size、
+    --conditions 之类），加载代码的一律剥掉 —— 故障车道自己加的那个
+    `--require <补丁>` 是唯一要加的。
+
+    剥的时候按引号分段（`--require "路径 带 空格"` 里的空格不算分隔）。
+    """
+    raw = os.environ.get("NODE_OPTIONS", "").strip()
+    if not raw:
+        return ""
+    try:
+        import shlex
+        parts = shlex.split(raw)
+    except ValueError:
+        return ""            # 引号不配对 ⇒ 整段丢掉，不猜
+    kept: list[str] = []
+    skip_next = False
+    for p in parts:
+        if skip_next:
+            skip_next = False
+            continue
+        if p in ("--require", "--import", "--experimental-loader", "--loader"):
+            skip_next = True     # 这些参数的值是要加载的文件/模块
+            continue
+        if p.startswith("--require=") or p.startswith("--import=") \
+                or p.startswith("--loader=") \
+                or p.startswith("--experimental-loader="):
+            continue
+        kept.append(p)
+    return " ".join(kept)
+
+
 def _fault_patch_env(ws: Path, tmp: Path, patch: Path, node_repo: bool,
                      extra: dict[str, str]) -> dict[str, str]:
     """装了补丁的车道环境（基线与每个注入跑**同一套加载方式**，只差规格与日志）。
@@ -1287,8 +1326,16 @@ def _fault_patch_env(ws: Path, tmp: Path, patch: Path, node_repo: bool,
     if node_repo:
         # **追加**而不是覆盖：宿主自己的 NODE_OPTIONS（例 --max-old-space-size）
         # 被丢掉就是改变宿主行为。
+        #
+        # 但**代码加载类参数不能继承**（2026-12-15 安全审查 P1-4）：
+        # `NODE_OPTIONS=--require <任意路径>` 是**可执行代码的入口** ——
+        # 继承它等于让目标仓库的每个 node 测试进程都加载那个文件
+        # （以 CI 权限执行）。`proc_env` 已经不把 `NODE_OPTIONS` 透传给
+        # 子进程了；这里从**本进程**取，只保留**不加载代码**的运行时参数
+        # （--max-old-space-size 之类），`--require` / `--import` /
+        # `--loader` 一律剥掉 —— 补丁自己的 `--require` 是唯一要加的。
         require = f'--require "{patch}"'
-        old_opts = env.get("NODE_OPTIONS", "").strip()
+        old_opts = _node_options_without_code_loaders()
         env["NODE_OPTIONS"] = f"{old_opts} {require}" if old_opts else require
     else:
         old = env.get("PYTHONPATH", "")

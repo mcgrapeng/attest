@@ -31,10 +31,14 @@ scrutinising:
   declared, that is a vulnerability.
 - **Secrets leaking into a child process.** The child environment is
   allowlisted (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR`, `SHELL`, `USER`,
-  `LOGNAME`, `TERM`, `CI`, `LC_*`, `NODE_*`, `PYTHON*`, plus the few
+  `LOGNAME`, `TERM`, `CI`, `LC_*`, `PYTHON*`, plus the few
   `POSTGRES_URL` / `DATABASE_URL` / `MEMORY_*` / `REQ_PLAN_*` variables the
-  tool needs). Anything outside that list must not reach the child — in
-  particular `AWS_*`, `GCP_*`, `AZURE_*`, `NPM_TOKEN` and `NODE_AUTH_TOKEN`.
+  tool needs). The `NODE_*` namespace is **not** allowlisted by prefix — only
+  `NODE_PATH`, `NODE_ENV`, `NODE_NO_WARNINGS`, `NODE_DISABLE_COLORS` and
+  `NODE_EXTRA_CA_CERTS` are passed through, and `NODE_OPTIONS` never is
+  (it can load code — see below). Anything outside that list must not reach
+  the child — in particular `AWS_*`, `GCP_*`, `AZURE_*`, `NPM_TOKEN`,
+  `NODE_AUTH_TOKEN` and `NODE_OPTIONS`.
 - **The tool writing into the target repository** outside the paths it was
   given. `req_plan.py scaffold` writes test files; every write must stay under
   `--out-dir` after normalisation.
@@ -86,7 +90,7 @@ scrutinising:
 2. **Child processes get an allowlisted environment only**: `PATH`, `HOME`,
    `LANG`/`LANGUAGE`, `TZ`, `TMPDIR`/`TEMP`/`TMP`, `SHELL`, `USER`/`LOGNAME`,
    `TERM`, `CI`, `SYSTEMROOT`/`COMSPEC` (Windows), the prefixes `LC_*`,
-   `NODE_*`, `PYTHON*`, plus the `POSTGRES_URL` / `DATABASE_URL` /
+   `PYTHON*`, plus the `POSTGRES_URL` / `DATABASE_URL` /
    `MEMORY_ITEST` / `MEMORY_RECONCILE_OUT_DIR` / `REQ_PLAN_RECONCILE_OUT_DIR`
    variables the tool itself needs.
 
@@ -95,8 +99,25 @@ scrutinising:
    `NODE_AUTH_TOKEN`, `PIP_INDEX_URL` with a password in it,
    `UV_INDEX_SECRET_PASSWORD`) do not reach the target repo's scripts. The
    `NPM_*` / `PNPM_*` / `YARN_*` / `PIP_*` / `UV_*` prefixes are not on the
-   allowlist at all, and `NODE_AUTH_TOKEN` is on an explicit **deny** list even
-   though `NODE_*` is allowed. If a repo's test command needs npm or pip
+   allowlist at all, and `NODE_AUTH_TOKEN` is on an explicit **deny** list.
+
+   **`NODE_*` is allowlisted by name, not by prefix** (since v0.1.39): only
+   `NODE_PATH`, `NODE_ENV`, `NODE_NO_WARNINGS`, `NODE_DISABLE_COLORS` and
+   `NODE_EXTRA_CA_CERTS` pass through. A `NODE_*` variable that is not on that
+   list — including any credential someone names `NODE_SECRET_TOKEN` — does not
+   reach the child. `NODE_TLS_REJECT_UNAUTHORIZED` is deliberately excluded:
+   it turns off TLS certificate verification, and inheriting it would let the
+   child talk to any server without checking its certificate.
+
+   **`NODE_OPTIONS` is never inherited.** It is an **entry point for
+   executable code**: `NODE_OPTIONS=--require <path>` makes every `node` child
+   process load that file. Passing the parent's value down would let whatever
+   set it run code under the child's privileges. The fault lane sets its own
+   `NODE_OPTIONS` (to load the injection patch) and keeps only the
+   code-free options of the parent's (`--max-old-space-size` and friends);
+   `--require` / `--import` / `--loader` are stripped.
+
+   If a repo's test command needs npm or pip
    configuration, put it in a config file (`.npmrc`, `pip.conf`) rather than in
    the environment.
 

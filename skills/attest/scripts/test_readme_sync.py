@@ -586,12 +586,27 @@ def main() -> int:
     deny = set(re.findall(r'"([A-Z_]+)"',
                           re.search(r"DENY = frozenset\(\{(.*?)\}\)",
                                     code, re.S).group(1)))
+    node_allow = set(re.findall(r'"([A-Z_]+)"',
+                                 re.search(r"NODE_ALLOW = frozenset\(\{(.*?)\}\)",
+                                           code, re.S).group(1)))
     # 真不变量在代码侧：凭据类前缀不得进白名单
     cred_prefixes = ("NPM_", "PNPM_", "YARN_", "PIP_", "UV_")
     leaked = sorted(p for p in cred_prefixes if p in prefixes)
     expect(not leaked, f"白名单里没有凭据前缀（代码侧，实际有：{leaked}）")
     expect("NODE_AUTH_TOKEN" in deny,
            "NODE_AUTH_TOKEN 在拒绝名单里（NODE_* 前缀内的 npm registry token）")
+    # `NODE_` **不得按前缀放行**（2026-12-15 安全审查 P1-4）：
+    # `NODE_OPTIONS` 是可执行代码的入口（`--require <路径>` ⇒ 每个 node
+    # 子进程都加载那个文件），继承它等于让攻击者指定的代码在 CI 权限下跑。
+    expect("NODE_" not in prefixes,
+           "NODE_ 不再按前缀放行（只走 NODE_ALLOW 的显式清单）")
+    expect("NODE_OPTIONS" not in node_allow,
+           "NODE_OPTIONS 不在放行清单里（它是代码加载入口）")
+    # `NODE_OPTIONS` 不必进 DENY —— `NODE_` 已经不走前缀放行了，
+    # 显式清单之外的键本来就进不去。DENY 是给**前缀内**的例外用的。
+    expect("NODE_OPTIONS" not in node_allow
+           and "NODE_" not in prefixes,
+           "NODE_OPTIONS 进不了子进程（既不在放行清单，前缀也不放行）")
     # 白名单只有一处定义 —— 各写一份时口径漂过（mutation_check 还在放行 NPM_ 前缀）
     for other in ("readiness.py", "selfcheck.py", "decision_points.py",
                   "mutation_check.py"):

@@ -20,6 +20,9 @@ reports/
 .omx-state-locks.identity.json
 .omx/tmux-hook.json
 
+# pi 运行态（机器本地：目标账本与 handoff 状态）
+.pi/
+
 # OMX 运行态（机器本地）：目标账本与 handoff 状态不进包
 .omx/
 

@@ -1,0 +1,138 @@
+"""报告层凭据脱敏的回归。
+
+**为什么有这条**：attest 把**失败用例的完整报错文本**放进报告的 `evidence`，
+而 GitHub Action 会把整份报告贴成 **PR 评论**（默认开启）—— 那是一个
+**会被持久化、被 GitHub 索引、可能公开**的载体。目标仓库测试里写死的
+`API_KEY` / 连接串 / `.env` 内容就这样以明文落进了公开评论。
+
+**这条要钉住三件事**：
+
+1. **凭据形态真的被换掉** —— key / token / 连接串 / 私钥 / `password=`。
+2. **判据没被改坏** —— `failure-diagnostics` 靠「期望值与实际值」判定，
+   脱敏不能把这条判成 warn。它靠 `expected`/`actual`/`got` 这些词，
+   脱敏**只碰凭据形态**，这些词原样保留。
+3. **不误伤普通诊断文本** —— `expected 99 got 1` 这种必须原样保留。
+   宁可漏脱，不可错脱（错脱会把报告变得没法读）。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import redact  # noqa: E402
+import readiness  # noqa: E402
+
+
+def expect(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+    print(f"  ok   {msg}")
+
+
+def main() -> int:
+    print("\n凭据形态：真的被换掉")
+    cases = [
+        ("sk-live-" "SUPERSECRET-9999", "api-key"),
+        ("sk-ant-api03-" "SUPERSECRETVALUE", "api-key"),
+        ("ghp_" "abcdefghijklmnopqrstuvwxyz0123456789", "github-token"),
+        ("github_pat_" "11ABCDEFG0abcdefghijklmnop", "github-token"),
+        ("AKIA" "IOSFODNN7EXAMPLE", "aws-key"),
+        ("xoxb-" "123456789012-abcdefghijkl", "slack-token"),
+        ("AIza" "SyA1234567890123456789012345678901234", "google-key"),
+        ("sk_live_" "abcdefghijklmnopqrstuvwx", "stripe-key"),
+        ("npm_" "abcdefghijklmnopqrstuvwxyz0123456789", "npm-token"),
+    ]
+    for raw, kind in cases:
+        out = redact.redact(raw)
+        expect(raw not in out, f"{kind} 被脱敏：{raw[:24]}…")
+        expect(f"<redacted:{kind}>" in out, f"{kind} 的占位符形态正确")
+
+    print("\n连接串与私钥：整块换掉")
+    out = redact.redact("connect failed: postgres://user:pass@host:5432/db")
+    expect("pass@host" not in out, "连接串里的口令被脱敏")
+    expect("<redacted:connection-string>" in out, "连接串的占位符形态正确")
+    out = redact.redact(
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n"
+        "-----END RSA PRIVATE KEY-----")
+    expect("MIIEpAIBAAKCAQEA" not in out, "私钥块内容被脱敏")
+
+    print("\n键 = 值：键名保留、值换掉")
+    out = redact.redact("password=hunter2")
+    expect("password=" in out, "键名保留（那是诊断信息的一部分）")
+    expect("hunter2" not in out, "值被脱敏")
+    out = redact.redact("password: 'hunter2'")
+    expect("hunter2" not in out, "带引号的值被脱敏")
+
+    print("\n名字里写着凭据字样的标识符（断言里内插出来的裸值）")
+    # 这一条最容易漏：`expected 99 got ${SECRET}` 在报错文本里只剩一个词，
+    # 没有 `key=` 的上下文 —— 靠的是**名字自己写着 SECRET**。
+    out = redact.redact("expected 99 got SUPER_SECRET_TOKEN_abc123")
+    expect("SUPER_SECRET_TOKEN_abc123" not in out, "内插出来的裸值被脱敏")
+    expect("expected 99 got" in out, "诊断文本原样保留")
+
+    print("\n不误伤：普通诊断文本原样保留")
+    keep = [
+        "expected 99 got 1",
+        "AssertionError: expected 3 to equal 4",
+        "expected 99 but got 100",
+        "test failed",
+        "secret: pending",
+        "token: expected",
+        "password field is empty",
+        "a.test.ts: fails",
+    ]
+    for raw in keep:
+        out = redact.redact(raw)
+        expect(out == raw, f"原样保留：{raw[:40]!r}")
+
+    print("\n判据没被改坏：failure-diagnostics 仍判 pass")
+    # 这条判据靠「失败详情里有没有带上期望值与实际值」判定 ——
+    # 特征词是 expected/actual/got/== 与错误类型名。
+    failed = ["a.test.ts: fails | expected 99 got SUPER_SECRET_TOKEN_abc123"]
+    chk = readiness.check_failure_diagnostics(failed)
+    expect(chk.status == "pass",
+           f"脱敏后仍判 pass（实际 {chk.status}：{chk.detail}）")
+    expect("redacted" not in " ".join(chk.evidence),
+           "判据的证据里没有占位符（脱敏发生在报告层，不在采集层）")
+
+    print("\n报告层：整份判据的 detail 与 evidence 都过一遍脱敏")
+    checks = [
+        readiness.Check("tests-green", "测试全绿", "fail", "1 个用例失败",
+                        ["a.test.ts: fails | expected 99 got sk-live-SECRET1234567"]),
+        readiness.Check("failure-diagnostics", "失败信息可定位", "pass", "ok",
+                        ["expected 99 got 1"]),
+    ]
+    n = readiness._redact_checks(checks)
+    expect(n >= 1, f"脱敏计数不为零（实际 {n}）")
+    joined = " ".join(c.detail + " " + " ".join(c.evidence) for c in checks)
+    expect("sk-live-SECRET1234567" not in joined, "报告里没有明文 key")
+    expect("expected 99 got 1" in joined, "普通诊断文本仍在")
+
+    print("\n脱敏计数：报告头部要写明脱了几处")
+    before = "expected 99 got sk-live-SECRET1234567"
+    after = redact.redact(before)
+    expect(redact.count_redactions(before, after) == 1, "脱敏处数算对")
+    expect(redact.count_redactions("plain text", "plain text") == 0,
+           "没脱敏时计数为 0")
+
+    print("\n高熵兜底：默认关（会误伤普通长标识符）")
+    long_id = "some-very-long-module-name-for-certainty"
+    expect(redact.redact(long_id) == long_id,
+           "默认不开高熵脱敏（普通标识符原样保留）")
+    # 连字符多的当包名/路径放过 —— 开了高熵也不能把路径吃掉
+    out = redact.redact(long_id, high_entropy=True)
+    expect(out == long_id, "开了高熵也不动连字符多的包名/路径")
+    token = "aB3xY9zQ1wE5rT7uI0oP2sD4fG6hJ8kL"   # 真的高熵 token
+    out = redact.redact(token, high_entropy=True)
+    expect(token not in out, "开了高熵脱敏后高熵 token 会被换掉")
+
+    print()
+    print("全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

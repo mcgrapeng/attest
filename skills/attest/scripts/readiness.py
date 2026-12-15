@@ -52,6 +52,7 @@ import module_names  # noqa: E402
 from module_names import module_tokens  # noqa: E402
 import mutation_check  # noqa: E402
 import proc_env  # noqa: E402
+import redact  # noqa: E402
 
 CODE_EXT = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
             ".py", ".pyi"}
@@ -5065,6 +5066,31 @@ def _tests_ran(m: Module, gate_scripts, raw: str, cov: dict,
     return not any(b in raw for b in blockers)
 
 
+def _redact_checks(checks: list[Check]) -> int:
+    """把全部判据的 detail 与 evidence 里的凭据换掉 ⇒ 返回脱敏了几处。
+
+    为什么在**报告层**做（而不是在采集层）：采集层（`_failed_tests_detail`）
+    的产物还要供 `check_failure_diagnostics` 判定「失败信息有没有带上
+    期望值与实际值」—— 那条判定靠 `expected` / `actual` / `got` 这些词，
+    在采集层脱敏会把判据本身改坏。
+
+    脱敏只针对**凭据形态**（key / token / 连接串 / 私钥），普通诊断文本
+    （`expected 99 got 1`）原样保留 —— 宁可漏脱，不可错脱。
+    """
+    n = 0
+    for c in checks:
+        d = redact.redact(c.detail)
+        n += redact.count_redactions(c.detail, d)
+        c.detail = d
+        ev: list[str] = []
+        for e in c.evidence:
+            r = redact.redact(e)
+            n += redact.count_redactions(e, r)
+            ev.append(r)
+        c.evidence = ev
+    return n
+
+
 def _print_section(title: str, items: list[Check]) -> None:
     """报告里的一个分节 —— 每条判据一行结论 + 证据 + 修法。"""
     if not items:
@@ -5252,6 +5278,15 @@ def run_readiness(args) -> int:
     n_fault_unasserted = sum(1 for r in fault_runs
                              if r.injected and r.green and not r.asserted)
 
+    # ---- 报告层脱敏：凭据不进报告（报告会被贴成 PR 评论）----
+    # 失败用例的完整报错文本在 evidence 里，而 GitHub Action 会把整份报告
+    # 贴成 PR 评论 —— 那是一个会被持久化、被索引、可能公开的载体。
+    # 目标仓库测试里写死的 key / 连接串就这么明文落进了公开评论。
+    # 脱敏发生在**报告层**（这里），不在 `_failed_tests_detail` 内部 ——
+    # 后者的返回值还要供 `check_failure_diagnostics` 判定「有没有带上
+    # 期望值与实际值」，那里靠 expected/actual/got 这些词，不能碰。
+    n_redacted = _redact_checks(checks)
+
     # ---- 结论：证据分层 + 三档，不用"达到交付条件"这种裁决措辞 ----
     # 为什么不是裁决：工具掌握的是"11 条机械判据的实测状态"，不是"这个模块能不能
     # 交付客户"。那两者之间隔着一整层未言明的推理（需求是否被正确理解、性能、安全、
@@ -5275,6 +5310,8 @@ def run_readiness(args) -> int:
             "module": m.path,
             "tables": m.tables,
             "checks": [c.__dict__ for c in checks],
+            # 脱敏了几处凭据 —— 报告会被贴成 PR 评论，得让人知道发生过这事
+            "redacted_secrets": n_redacted,
             # 三段都是**顶层并列键**，不进 conclusion（规格 §7.4）
             "decision_points": dpe_acc,
             "alignment": dpe_align,
@@ -5302,6 +5339,10 @@ def run_readiness(args) -> int:
           f" / 单测 {len(m.tests)} 个"
           f" / itest {len(m.itests)} 个"
           + (f" / 表 {', '.join(m.tables)}" if m.tables else ""))
+    if n_redacted:
+        # 说清「这里原来是凭据」而不是静默改写 —— 读报告的人得知道
+        print(f"（已脱敏 {n_redacted} 处凭据：报告会被贴成 PR 评论，"
+              f"不脱敏就会明文落进公开评论）")
     print()
 
     if dpe_plan is not None:

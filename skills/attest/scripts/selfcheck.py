@@ -50,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import error_blocks  # noqa: E402
 import module_names  # noqa: E402
 import proc_env  # noqa: E402
-from dep_links import link_deps  # noqa: E402
+from dep_links import link_deps, safe_write_text  # noqa: E402
 from module_names import module_tokens  # noqa: E402
 
 # ---------------------------------------------------------------- 常量
@@ -869,7 +869,9 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
             # 那是"判不了"，不是"判出红"，演示力弱得多。
             stub = _stub_text(module_rel, target)
             try:
-                target.write_text(stub, encoding="utf-8")
+                if not safe_write_text(target, stub):
+                    return res(kind, rel, False, None, None, [],
+                               "副本里是软链 ⇒ 不注入（写它会改到仓库外的原件）")
             except OSError as e:
                 return res(kind, rel, False, None, None, [],
                            f"写不进去目标文件：{e}")
@@ -894,7 +896,9 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
             new_text, note = _inject_sleep(text, target)
             if new_text is None:
                 return res(kind, rel, False, None, None, [], note)
-            target.write_text(new_text, encoding="utf-8")
+            if not safe_write_text(target, new_text):
+                return res(kind, rel, False, None, None, [],
+                           "副本里是软链 ⇒ 不注入（写它会改到仓库外的原件）")
         elif kind == "strip-observability":
             target, lineno, note = _pick_strip_target(copy_root, module_rel)
             if target is None:
@@ -905,7 +909,9 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
                 return res(kind, rel, False, None, None, [],
                            "剥掉可观测性调用后文件解析不过（Python ast 校验）—— 不注入")
             try:
-                target.write_text(new_text, encoding="utf-8")
+                if not safe_write_text(target, new_text):
+                    return res(kind, rel, False, None, None, [],
+                               "副本里是软链 ⇒ 不注入（写它会改到仓库外的原件）")
             except OSError as e:
                 return res(kind, rel, False, None, None, [],
                            f"写不进去目标文件：{e}")
@@ -919,7 +925,9 @@ def _run_one_fault(kind: str, readiness_py: Path, repo: Path,
                 return res(kind, rel, False, None, None, [],
                            "移除用例后文件解析不过（Python ast 校验）—— 不注入")
             try:
-                target.write_text(new_text, encoding="utf-8")
+                if not safe_write_text(target, new_text):
+                    return res(kind, rel, False, None, None, [],
+                               "副本里是软链 ⇒ 不注入（写它会改到仓库外的原件）")
             except OSError as e:
                 return res(kind, rel, False, None, None, [],
                            f"写不进去目标文件：{e}")

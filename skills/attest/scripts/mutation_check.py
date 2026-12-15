@@ -53,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from code_strip import strip_js_code, strip_py_code  # noqa: E402
-from dep_links import link_deps  # noqa: E402
+from dep_links import link_deps, safe_write_text  # noqa: E402
 import proc_env  # noqa: E402
 from decision_points import (  # noqa: E402
     _anchor_at, detect_backend, scope_stacks, structural_points)
@@ -472,10 +472,23 @@ def match_case(case: str, full_path: str) -> bool:
 
 
 def _copy_repo(repo: Path, dst: Path) -> None:
-    """把仓库复制到 dst（跳过依赖目录与构建产物）。"""
+    """把仓库复制到 dst（跳过依赖目录与构建产物）。
+
+    **软链按目标内容复制（解引用），不复制软链本身** —— 之前传了
+    `symlinks=True`，软链原样进了副本；后面写回变异内容时
+    `target.write_text(...)` 会**顺着软链写进仓库外的原始文件**
+    （实测：副本里的软链 → 仓库外的文件，那文件的内容被改了）。
+
+    这条直接违反 SKILL.md 声明的「它不改你的仓库」—— 软链是绕过后门。
+
+    `shutil.copytree` 的默认行为（`symlinks=False`）就是解引用：软链指向
+    仓库内的文件 ⇒ 复制内容（副本里是一个普通文件，写它不碰原件）；
+    软链指向仓库外的文件 ⇒ 复制**外部内容**（副本里也是普通文件，
+    写它同样不碰原件）。两种情况都安全。
+    """
     ignore = shutil.ignore_patterns(*SKIP_DIRS, "*.pyc", "*.pyo", ".DS_Store")
     shutil.copytree(repo, dst, ignore=ignore, dirs_exist_ok=True,
-                    symlinks=True)
+                    symlinks=False)
 
 
 def _has_deps(repo: Path, ws_rel: str) -> bool:
@@ -673,11 +686,19 @@ def run_mutation_check(repo: Path, ws_rel: str,
                     res["notes"].append(
                         f"{rel}:{mut.line} 变异后解析不过 ⇒ 判不了")
                     continue
-            target.write_text(mutated_text, encoding="utf-8")
+            # **写副本用 `safe_write_text`** —— 拒绝写软链。
+            # 副本本身已经是解引用后的普通文件（`_copy_repo` 改了解引用），
+            # 这道是兵底 —— 万一以后有人把复制改回 `symlinks=True`，
+            # 这里仍然不往软链上写（软链会写穿到仓库外的原件）。
+            if not safe_write_text(target, mutated_text):
+                res["not_applicable"] += 1
+                res["notes"].append(
+                    f"{rel}:{mut.line} 副本里是软链 ⇒ 跳过（写它会改到仓库外的原件）")
+                continue
             try:
                 code, out = _run_tests(runner, cwd, test_rels, env, timeout)
             finally:
-                target.write_text(original, encoding="utf-8")
+                safe_write_text(target, original)
             if code == 127:
                 res["notes"].append(out.strip()[:200] or "测试命令跑不起来")
                 return res

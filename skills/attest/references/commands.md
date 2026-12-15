@@ -24,14 +24,22 @@
 - **执行前可以先看**：`--dry-run` 只列出将要执行的脚本与确切命令，然后退出。
   正常模式也会在报告头部回显一行「将执行的仓库脚本」，**包含仓库自己的 test 命令**
   （那是工具跑得最多的一层，逐个测试文件跑）。`--json` 时这行走 stderr，stdout 保持纯 JSON。
+  印的是**实际执行的 argv**（env 前缀单独列出、尾部通配已去掉）—— 审计行与真正跑的
+  是同一条命令。
 - **子进程只拿到白名单环境变量**（PATH、HOME、LANG、TZ、TMPDIR、SHELL、CI、
-  `LC_*`、`NODE_*`、`PYTHON*`、POSTGRES_URL 等）。
+  `LC_*`、`PYTHON*`、POSTGRES_URL 等）。
   你 shell 里的**云厂商密钥**（`AWS_*` / `GCP_*` / `AZURE_*`）与**仓库凭据**
   （`NPM_TOKEN`、`NODE_AUTH_TOKEN`、`PIP_INDEX_URL` 里的密码、
   `UV_INDEX_SECRET_PASSWORD`）都**不会**传下去 ——
   `NPM_*`/`PNPM_*`/`YARN_*`/`PIP_*`/`UV_*` 这些前缀根本不在白名单里，
   `NODE_AUTH_TOKEN` 另外在拒绝名单上。仓库的 test 命令要 npm/pip 配置就用配置文件
   （`.npmrc` / `pip.conf`），别放环境变量。
+  **`NODE_*` 不按前缀放行** —— 只放行 `NODE_PATH` / `NODE_ENV` /
+  `NODE_NO_WARNINGS` / `NODE_DISABLE_COLORS` / `NODE_EXTRA_CA_CERTS`。
+  任何不在这个清单里的 `NODE_*`（包括自造的 `NODE_SECRET_TOKEN`）都**不传下去**。
+  **`NODE_OPTIONS` 永不继承** —— 它是**可执行代码的入口**
+  （`NODE_OPTIONS=--require <任意路径>` ⇒ 每个 node 子进程都加载那个文件）。
+  `NODE_TLS_REJECT_UNAUTHORIZED` 也不放行（它关掉 TLS 证书校验）。
 - **PG 连接串不进命令行参数**：解析成 `PGHOST` / `PGPASSWORD` 等环境变量传给 `psql`，
   不出现在进程表里。注意 `POSTGRES_URL` 本身会透传给仓库自己的脚本（仓库的集成车道
   要连库）。真正能用的开关只有两个：把 `POSTGRES_URL` / `DATABASE_URL` 从环境里
@@ -47,8 +55,16 @@
   `--out-dir` 里写测试文件（写入范围被限制在 `--out-dir` 与仓库根之内；钉里带 `..`
   或绝对路径 ⇒ 拒绝并报红，不写盘）、`baseline` 与 `reconcile` 在 `--out`（默认
   `scripts/`）里写对拍脚本（文件已存在时要 `--force` 才覆盖）。
+  **工具自己拼的输出路径也不能跑出仓库** —— `new` 的默认路径由 feature 名拼出来
+  （位置参数，可以带 `..`）⇒ 带 `..` 的 feature 名会被拒绝并报红，不写盘；
+  显式 `--out` 指向仓库外只**提示**不拒绝（那是用户自己的选择）。
 - **钉只能指向仓库内的文件**：越界的钉不读也不写（计划里的路径不能用来探测仓库外的
   文件）。
+- **报告里的凭据会被脱敏**：失败用例的报错文本会进报告，而 GitHub Action 默认把
+  整份报告贴成 **PR 评论**（会被持久化、被索引、可能公开）⇒ 报告层会把凭据形态
+  （key / token / 连接串 / 私钥 / `password=`）换成 `<redacted:kind>`，头部会写明
+  脱敏了几处。普通诊断文本（`expected 99 got 1`）**原样保留** ——
+  「失败信息可定位」那条判据要靠它。
 
 ## 聚合故障车道（`--fault-lane`）
 

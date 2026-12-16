@@ -115,6 +115,30 @@ def main() -> int:
     expect(c6.module_changed, "标出了模块不同")
     expect("lib" in compare.render(c6), "报告里点出了这次的模块")
 
+    print("\n结果与证据分两维看（不是一维 rank）")
+    # 「结果变坏」与「证据变弱」是两件事 —— 混成一维会报错：
+    # `实测通过 → 阻塞` 里结果坏了，而证据可能反而变硬了（静态 → 实测）。
+    c7 = compare.compare(snap({"x": ("pass", "executed")}),
+                         snap({"x": ("fail", "static")}))
+    expect([x.key for x in c7.regressed] == ["x"],
+           "实测通过 → 阻塞 归到「变差」")
+    expect("结果变差" in c7.regressed[0].reason,
+           f"理由说的是「结果变差」而不是「证据变弱」（实际 {c7.regressed[0].reason!r}）")
+
+    c8 = compare.compare(snap({"x": ("pass", "static")}),
+                         snap({"x": ("pass", "executed")}))
+    expect([x.key for x in c8.improved] == ["x"],
+           "静态通过 → 实测通过 归到「变好」")
+    expect("证据更硬" in c8.improved[0].reason,
+           f"理由说的是「证据更硬」（实际 {c8.improved[0].reason!r}）")
+
+    c9 = compare.compare(snap({"x": ("fail", "static")}),
+                         snap({"x": ("warn", "static")}))
+    expect([x.key for x in c9.improved] == ["x"],
+           "阻塞 → 待人工确认 归到「变好」")
+    expect("结果变好" in c9.improved[0].reason,
+           f"理由说的是「结果变好」（实际 {c9.improved[0].reason!r}）")
+
     print("\n快照：读 JSON，读不了时给人话")
     tmp = mkdtemp()
     good = tmp / "snap.json"

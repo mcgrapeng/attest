@@ -8,17 +8,18 @@
 的东西（顶层 `checks` 数组，每条带 `key` / `status` / `evidence_kind`），
 用它当快照不需要新增任何输出格式，也不会让报告多一个必须维护的分支。
 
-**判据状态的秩序**（`rank`）：
+**两维分开看** —— 「结果」与「证据」不是一回事：
 
-| 状态 | 含义 | rank |
+| 维度 | 秩序 | 问的是什么 |
 | --- | --- | --- |
-| `pass` + `executed` | 实测通过 —— 真的跑了，而且过了 | 3 |
-| `pass` + `static` | 静态信号 —— 从源码读出来的（弱） | 2 |
-| `warn` | 待人工确认 | 1 |
-| `fail` | 阻塞项 | 0 |
-| `skipped` / `untested` | 无信号 —— 没测到 | -1 |
+| **结果** | 通过 > 待人工确认 > 阻塞 > 没测到 | 代码变好还是变坏 |
+| **证据** | 实测 > 静态信号 > 没测到 | 这个结论有多可信 |
 
-**但 rank 不能单独用** —— 有两种转移必须单独说，否则报告会骗人：
+混成一维会报错：`实测通过 → 阻塞` 里，结果变坏了，而证据可能反而**变硬**了
+（静态信号 → 实测）。用一维 rank 判，它会被说成「证据变弱了」—— 那是错的，
+而且会让人搞不清该去改代码还是该去改测试。
+
+**两种转移必须单独说，否则报告会骗人**：
 
 1. **有信号 → 无信号** = **变差**（信号丢了）。
    最要命的是 `fail → untested`：上次明明报出阻塞项，这次报「未实测」。
@@ -27,7 +28,7 @@
    上次没给 `--plan`，这次给了，然后查出了问题 ⇒ 代码没变差，是**测量开始
    工作了**。把它算成「变差」会让人去改代码，而该做的是去修那个问题。
 
-其余按 rank 升降：升 = 变好，降 = 变差。
+其余按两维判：结果好 = 变好，证据硬 = 也算变好（结论更可信了）。
 """
 from __future__ import annotations
 
@@ -38,12 +39,25 @@ from pathlib import Path
 #: 无信号（没测到）
 NO_SIGNAL = {"skipped", "untested"}
 
-#: 状态的 rank —— 越大越「好」（信号更硬、更正面）。
-RANK: dict[tuple[str, str], int] = {
-    ("pass", "executed"): 3,
-    ("pass", "static"): 2,
-    ("warn", "static"): 1,
-    ("fail", "static"): 0,
+#: **结果**的好坏（越大越好）：通过 > 待人工确认 > 阻塞 > 没测到。
+#:
+#: 这是「代码变好还是变坏」的那一维。
+RESULT_RANK: dict[str, int] = {
+    "pass": 2,
+    "warn": 1,
+    "fail": 0,
+}
+
+#: **证据**的强度（越大越硬）：实测 > 静态信号 > 没测到。
+#:
+#: 这是「这个结论有多可信」的那一维 —— 与结果好坏**不是一回事**。
+#:
+#: 为什么要分两维：`实测通过 → 阻塞` 这条转移里，证据**变强了**（静态 → 实测），
+#: 变坏的是**结果**。用一维的 rank 判，它会被说成「证据变弱了」—— 那是错的。
+EVIDENCE_RANK: dict[str, int] = {
+    "executed": 2,
+    "static": 1,
+    "untested": 0,
 }
 
 #: 状态的中文标签（报告显示用）
@@ -74,8 +88,14 @@ class Snapshot:
     titles: dict[str, str] = field(default_factory=dict)
 
     def rank(self, key: str) -> int:
-        st, ek = self.states.get(key, ("untested", "untested"))
-        return RANK.get((st, ek), -1)
+        """结果的 rank（越大越好）。"""
+        st, _ = self.states.get(key, ("untested", "untested"))
+        return RESULT_RANK.get(st, -1)
+
+    def evidence(self, key: str) -> int:
+        """证据的 rank（越大越硬）。"""
+        _, ek = self.states.get(key, ("untested", "untested"))
+        return EVIDENCE_RANK.get(ek, 0)
 
     def is_no_signal(self, key: str) -> bool:
         st, _ = self.states.get(key, ("untested", "untested"))
@@ -184,7 +204,8 @@ def compare(before: Snapshot, after: Snapshot) -> Comparison:
        问题还在，只是不再被看见）
     3. **无信号 → 有信号（且是 warn/fail）** ⇒ 新暴露（测量开始工作了，
        不是代码变差）
-    4. rank 升 ⇒ 变好；降 ⇒ 变差
+    4. 两边都有信号 ⇒ **分两维看**：先看结果（代码变好还是变坏），
+       结果没变再看证据（结论是不是更可信了）
     """
     out = Comparison()
     out.before_module = before.module
@@ -232,11 +253,25 @@ def compare(before: Snapshot, after: Snapshot) -> Comparison:
             out.surfaced.append(_mk(key, titles, b_lab, a_lab, reason))
             continue
 
-        b_rank, a_rank = before.rank(key), after.rank(key)
-        if a_rank > b_rank:
-            out.improved.append(_mk(key, titles, b_lab, a_lab, "证据更硬了"))
-        elif a_rank < b_rank:
-            out.regressed.append(_mk(key, titles, b_lab, a_lab, "证据变弱了"))
+        # 剩下的情形：**两边都有信号**。此时分两维看 ——
+        # **结果**变好变坏，与**证据**变硬变软，是两件不同的事。
+        #
+        # 为什么必须分开：`实测通过 → 阻塞` 里，结果变坏了（代码真的有
+        # 问题），而证据可能反而**变硬**了（静态信号 → 实测）。用一维的
+        # rank 判，它会被说成「证据变弱了」—— 那是错的，而且会让人
+        # 搞不清该去改代码还是该去改测试。
+        b_res, a_res = before.rank(key), after.rank(key)
+        b_ev, a_ev = before.evidence(key), after.evidence(key)
+        if a_res > b_res:
+            out.improved.append(_mk(key, titles, b_lab, a_lab, "结果变好了"))
+        elif a_res < b_res:
+            out.regressed.append(_mk(key, titles, b_lab, a_lab, "结果变差了"))
+        elif a_ev > b_ev:
+            out.improved.append(_mk(key, titles, b_lab, a_lab,
+                                    "结果没变，但证据更硬了"))
+        elif a_ev < b_ev:
+            out.regressed.append(_mk(key, titles, b_lab, a_lab,
+                                    "结果没变，但证据变弱了"))
         else:
             out.unchanged += 1
     return out

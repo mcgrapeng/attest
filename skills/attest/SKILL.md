@@ -135,7 +135,22 @@ references/workflow.md。
 
 ## Usage（常用命令）
 
-脚本都直接用 `python3` 跑（没有 `run_script` 包装层）：
+**斜杠命令**（`install.py` 会把它们链到各 agent 的命令目录）：
+
+| 命令 | 用途 | 耗时 |
+| --- | --- | --- |
+| `/attest-check <计划>` | 核对每一个钉（文件、用例名、维度、豁免） | ~0.1s |
+| `/attest-readiness <模块>` | 交付就绪度判定（默认档） | ~1s |
+| `/attest-full <模块>` | 全开档：`--repeat 3 --mutation-check --fault-lane` | ~2.5s |
+| `/attest-new <需求名>` | 生成计划骨架 | ~1s |
+| `/attest-plan <需求名>` | 计划全流程（骨架 → 填 → 升级 → 认领 → 生成 → 核对） | 分钟级 |
+| `/attest-scaffold <计划>` | 生成测试骨架（断言留 TODO） | ~1s |
+| `/attest-drift <计划>` | 跨存储对账（生成脚本，或跑你已有的那个） | 秒级 |
+| `/attest-verify <模块>` | 反向验证：往副本注入已知缺陷，验证判据翻红 | 分钟级 |
+
+命令文件在 `commands/` 下（一个 agent 目录一份软链 ⇒ 同一批文件不会漂）。
+
+**脚本**都直接用 `python3` 跑（没有 `run_script` 包装层）：
 
 | Script | 用途 |
 | --- | --- |

@@ -55,10 +55,22 @@ def para_with(text: str, marker: str) -> str:
 
 
 def faq_answer(text: str, needle: str) -> str:
-    """FAQ 里那个 **…needle…** 问答的答案段。"""
+    """FAQ 里那个问题的答案段。
+
+    **两种形态都认**：
+    · `**…needle…**\n答案`（紧凑写法）
+    · `<summary>…needle…</summary>\n\n答案`（折叠写法 —— README 用这个，
+      问题在 summary 里，答案在 details 正文里）
+    """
     m = re.search(r"\*\*[^*\n]*" + re.escape(needle) + r"[^*\n]*\*\*\n(.+?)(?=\n\n|\n# )",
                   text, re.S)
-    return m.group(1).strip() if m else ""
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"<summary>[^\n]*" + re.escape(needle) + r"[^\n]*</summary>"
+                  r"\s*\n(.+?)(?=\n</details>|\n\n|\n# )", text, re.S)
+    if m:
+        return m.group(1).strip()
+    return ""
 
 
 # ------------------------------------------------------------ 写盘面：代码推导

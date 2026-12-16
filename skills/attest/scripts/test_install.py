@@ -51,6 +51,18 @@ def links(home: Path) -> list[Path]:
             home / ".config" / "opencode" / "skills" / "attest"]
 
 
+def command_dirs(home: Path) -> list[Path]:
+    """斜杠命令装到哪几个目录（与 install.py 的 COMMAND_DIRS 同一条）。"""
+    return [home / ".claude" / "commands",
+            home / ".codex" / "prompts",
+            home / ".config" / "opencode" / "command",
+            home / ".pi" / "agent" / "prompts"]
+
+
+def command_sources() -> list[Path]:
+    return sorted((SKILL_DIR / "commands").glob("attest-*.md"))
+
+
 def test_install_and_uninstall() -> None:
     print("\n安装：四条软链 + 自检")
     home = mkdtemp()
@@ -82,6 +94,54 @@ def test_install_and_uninstall() -> None:
     expect("不是软链" in r3.stderr or "不是软链" in r3.stdout,
            "说明了为什么不删")
     expect((real / "keep.txt").is_file(), "用户的真实目录内容还在")
+
+    print("\n斜杠命令：装到各 agent 的命令目录")
+    cmds = command_sources()
+    expect(bool(cmds), f"skill 里有命令文件（实际 {len(cmds)} 个）")
+    home3 = mkdtemp()
+    r5 = run(home3)
+    expect(r5.returncode == 0, "装命令那步不报错")
+    for d in command_dirs(home3):
+        for c in cmds:
+            p = d / c.name
+            expect(p.is_symlink(), f"{p.relative_to(home3)} 是软链")
+            expect(p.resolve() == c.resolve(),
+                   f"{p.relative_to(home3)} 指向 skill 里的命令源")
+    # 命令文件的 frontmatter 要有 name 与 description（缺了就没有命令名/补全）
+    for c in cmds:
+        text = c.read_text(encoding="utf-8")
+        expect(text.startswith("---"), f"{c.name} 有 frontmatter")
+        expect(f"name: {c.stem}" in text, f"{c.name} 的 name 与文件名一致")
+        expect("description:" in text, f"{c.name} 有 description")
+
+    print("\n斜杠命令：重复安装幂等（不重复报「覆盖已有软链」）")
+    r6 = run(home3)
+    expect(r6.returncode == 0, "第二次装命令也成功")
+    for d in command_dirs(home3):
+        for c in cmds:
+            expect((d / c.name).is_symlink(),
+                   f"{(d / c.name).relative_to(home3)} 仍是软链")
+
+    print("\n斜杠命令：别人的真实文件不被删")
+    home4 = mkdtemp()
+    real_cmd = home4 / ".claude" / "commands" / "attest-check.md"
+    real_cmd.parent.mkdir(parents=True, exist_ok=True)
+    real_cmd.write_text("用户自己的内容\n", encoding="utf-8")
+    r7 = run(home4)
+    expect(r7.returncode != 0, "有真实文件时退出码非 0（报告了问题）")
+    expect(real_cmd.read_text(encoding="utf-8") == "用户自己的内容\n",
+           "用户的真实文件没被动")
+
+    print("\n卸载：只删指向本 skill 的命令软链")
+    r8 = run(home3, "--uninstall")
+    expect(r8.returncode == 0, "卸载退出码 0")
+    for d in command_dirs(home3):
+        for c in cmds:
+            p = d / c.name
+            expect(not p.exists() and not p.is_symlink(),
+                   f"{p.relative_to(home3)} 已删")
+    # 别人的文件不动
+    expect(real_cmd.is_file(), "用户的真实命令文件还在")
 
     print("\n卸载：只删软链")
     r4 = run(home, "--uninstall")

@@ -5,7 +5,7 @@
   </picture>
   <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
   <p>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</p>
-  <p><sub>25 criteria · 4 kinds of evidence · 1 command · 8 things it refuses to judge</sub></p>
+  <p><sub>25 criteria · 4 kinds of evidence · 8 slash commands · 8 things it refuses to judge</sub></p>
 </div>
 
 <div align="center">
@@ -17,6 +17,108 @@
 <sub><b>English</b> · <a href="README.zh-CN.md">中文</a> — two languages, one page: same sections, same order, same numbers.</sub>
 
 </div>
+
+---
+
+A coverage badge tells you **the code ran**.
+A green CI tells you **the suite passed**.
+Neither tells you **whether anyone would have noticed the bug**.
+
+> A module reached 90% line coverage. The one path that mattered — the one that
+> writes to the second store — had no assertion on it at all. The suite was
+> green, the badge was green, and the data had been drifting for a month. That
+> gap, *green without evidence*, is what attest closes.
+
+It runs on your machine, against your repository — no service, no account, no
+telemetry. **Your** tests, **your** coverage gate, **your** reconciliation
+script.
+
+<br/>
+
+## What it looks like
+
+<div align="center">
+  <img alt="attest overview: the 25 criteria split into one measured pass, six static signals and eighteen with no signal, next to the eight things attest refuses to judge, above the verdict line of a real run"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.en.svg"
+       width="100%">
+</div>
+
+<sub>One real run. Every criterion is either evidence you can re-run, or a
+statement that it could not be measured.</sub>
+
+**The four kinds of evidence** are the whole design:
+
+<div align="center">
+  <img alt="The four kinds of evidence attest reports: measured, static signal, not measured, not judged"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/evidence-kinds.en.svg"
+       width="100%">
+</div>
+
+A criterion that could not be measured is reported as **not measured**, with the
+missing precondition named. That is the difference between the third row and a
+green tick, and it is the difference the whole tool exists for.
+
+**The two-way reconciliation** — the plan against the code, the decision points
+against the invariants:
+
+<div align="center">
+  <img alt="attest's two-way reconciliation: the plan's decision-point list against the decision points derived from the code, high-risk decision points against the invariants that claim them, and invariants against the decision points that claim them — each side marked human-written or machine-derived"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/reconcile-2way.en.svg"
+       width="100%">
+</div>
+
+## Why it exists
+
+Coverage measures **execution**. attest measures **evidence**. Those are not
+the same thing, and the gap between them is where the defects live:
+
+- Lines executed by a test that asserts nothing.
+- A requirement pinned to a test case that was renamed last sprint.
+- Two stores that disagree, where nothing in CI compares them.
+- A dependency that fails, and a suite that was never told what should happen.
+
+So attest answers the delivery question with **evidence**, sorted into four
+kinds — and it refuses to convert a gap into a pass.
+
+It is also **read-only on purpose**. The fault lane copies its injection patch
+into a temporary directory and deletes it when the lane finishes; the mutation
+lane copies your code before it breaks anything. `readiness.py` writes nothing
+into your repository, and that is a product boundary rather than a missing
+feature.
+
+**It never prints a verdict.** The report ends with a fixed list of the eight
+things it refuses to judge — requirement understanding, product behaviour,
+performance, security, availability, operational readiness, concurrency
+correctness, behaviour at scale — and asks who owns each one. The delivery
+decision stays with whoever owns it. The name avoids *verify*, *certify* and
+*sign-off* on purpose.
+
+## Features
+
+**Evidence, not verdicts**
+
+- **Four kinds of evidence** — measured / static signal / not measured / not judged. A static signal can never carry a pass on its own.
+- **"Not measured" names the precondition** — the missing dependency, the wrong module path, the absent `--plan`. It is never rounded up to a pass.
+- **Thresholds belong to your repository** — attest drives *your* coverage gate and judges it by its exit code. Generic thresholds are a fallback and do not block by default.
+- **Every number is re-runnable** — the report prints the command it ran. One command, same input, same output.
+
+**The checks**
+
+- **The 25 criteria** — test health, code shape, cross-store data, fault tolerance, requirement coverage. [Full list](#what-it-measures).
+- **Two-way reconciliation** — the plan's decision points against the ones derived from your code, in both directions; each high-risk decision point needs an owning invariant or a written exemption.
+- **A pin has to kill the defect** — a pin that only *exists* proves nothing; attest breaks the source at the pinned point and runs the pinned case.
+- **Cross-store reconciliation** — runs *your* reconciliation script and judges the drift per tenant kind. Production drift blocks; test-tenant drift does not.
+- **Fault lane** — injects one declared fault at a time into your own aggregate test command and compares against a no-injection baseline.
+- **Reverse verification** — injects a known defect into a copy and checks the criteria go red. A tool that only prints green is worth believing only after you have seen it fail.
+
+**Built for daily use**
+
+- **Eight slash commands** — `/attest-check`, `/attest-readiness`, `/attest-full`, `/attest-new`, `/attest-plan`, `/attest-scaffold`, `/attest-drift`, `/attest-verify`. [Quick start](#slash-commands).
+- **One second for the default run.** The expensive switches cost about one second more, not a coffee break.
+- **Zero third-party dependencies** — Python 3.11+ and nothing else. It drives your toolchain instead of installing one.
+- **No telemetry, no account, no service.** It runs on your machine.
+
+## Quick start
 
 **Install it into your agent:**
 
@@ -30,223 +132,50 @@ npx skills add mcgrapeng/attest
 python3 .agents/skills/attest/scripts/readiness.py src/auth --repo .
 ```
 
-<div align="center">
-  <img alt="attest overview: 25 criteria split into 1 measured pass, 6 static signals and 18 with no signal, next to the 8 things attest refuses to judge, above the verdict line of a real run"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.en.svg"
-       width="100%">
-</div>
-
-## Your five questions
-
-Most people meet attest with a broad question like "can this module ship?". The
-useful question is narrower, and it comes in five parts: **which tests should
-this requirement have, do those tests really exist, is the suite complete
-enough, can those tests actually catch a defect, and can you run them?** Those
-five are what attest is built around, and it answers each one with evidence
-rather than with a verdict.
-
-| Your question | What attest does | Where you see it |
-| --- | --- | --- |
-| **Which tests should this requirement have?** | Reverse-derives the **decision points** in your code — branches, error paths, resource limits, state changes — and reconciles them, in both directions, with the **invariants** your plan lists. Each of the four high-risk kinds needs an owning invariant or a written exemption; the rest are counted. | `req_plan.py upgrade` / `assign`; the *plan matches the machine-derived decision points*, *the decision points are covered* and *every invariant reaches a decision point* criteria |
-| **Do those tests really exist?** | Every pin in the plan must point at a file in your repository and at a test case that exists in it. A missing file, or a case name that is not there, is red. | `req_plan.py check`; the *requirement is covered* criterion |
-| **Is the suite complete enough?** | Both directions: every high-risk decision point needs an owning invariant or a written exemption, and every invariant needs a decision point that claims it. On top of that it drives your repository's own coverage gate. | the *decision points are covered*, *every invariant reaches a decision point* and *core logic is covered* criteria |
-| **Can those tests actually catch a defect?** | Breaks your source on purpose and runs the pinned test: red means the suite catches that class of defect, green means it does not. A pin also has to kill the defect **at its own location**. | `--mutation-check` and `--discriminating`; the *the tests can find defects*, *the pin has discriminating power* and *assertion oracles are independent* criteria |
-| **Can you run them and cover the requirement?** | Runs your repository's own test lanes and prints, for each of the 25 criteria, either the evidence — the command, its exit code, its output — or the precondition that was missing. | `readiness.py` |
-
-Two halves of the first question, and only one of them is attest's. The **code**
-side is derived: attest reads your source and finds the decision points in it. The
-**requirement** side is written into the plan by whoever read the requirement —
-attest then holds the two against each other and names what is missing. The
-derivation is only as good as its backend: with a TypeScript AST backend it is
-L3, without one it falls back to lexical heuristics that may over-report, and in
-that case the three decision-point criteria warn instead of failing.
-
-The mutation check sets no score. How many mutants have to die is your
-project's threshold, not attest's call — and a sample of dead mutants is not the
-same as a strong suite, which the report says rather than hides.
-
-> **What this does not settle.** A pin proves that a behaviour contract hangs on a
-> test case that exists. It does not prove that the contract is the right reading
-> of the requirement. Requirement understanding, product behaviour, performance,
-> security, availability, operational readiness, concurrency correctness and
-> behaviour at scale are out of scope by design: the report lists all eight every
-> time and asks who owns each one. A static signal never carries a pass on its own,
-> and anything that could not be measured is reported as *not measured*, with the
-> missing precondition named.
-
-**So what is attest?** The auditor and the designer of a test suite. It derives
-what the code says should be tested, holds the plan and the code against each
-other, proves that the pinned tests can fail on a real defect, then runs
-everything and reports what is proven, what is not, and what it refuses to
-judge. The delivery decision stays with whoever owns it — the name avoids
-*verify*, *certify* and *sign-off* on purpose.
-
-## The four kinds of evidence
-
-A coverage number tells you the code ran. It does not tell you that an assertion
-would fail, that the plan's pins point at files that exist, or that two stores
-have not drifted apart. `attest` answers the delivery question with **evidence**,
-sorted into four kinds:
-
-<div align="center">
-  <img alt="The four kinds of evidence attest reports: measured, static signal, not measured, not judged"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/evidence-kinds.en.svg"
-       width="100%">
-</div>
-
-| Evidence kind | What it means |
-| --- | --- |
-| **Measured** | Something ran: the command, its exit code and its output are in the report |
-| **Static signal** | Read out of the source, not run. **Can never support a pass on its own** |
-| **Not measured** | Could not be measured, and the report names the precondition that was missing |
-| **Not judged** | Out of scope by design: requirement understanding, product behaviour, performance, security, availability, operational readiness |
-
-attest prints these four kinds in Chinese. The English↔Chinese name mapping is in
-[references/criteria.md](skills/attest/references/criteria.md); this page uses
-the English names throughout.
-
-The measurement is real, not inferred. `attest` runs the target repo's **own**
-test command, its **own** coverage gate, its **own** reconciliation script, and
-queries the PostgreSQL catalog for the actual schema. Where it cannot measure
-something, it says so instead of passing it.
-
-**Supported today:** the **readiness checker** measures TypeScript / JavaScript and
-Python. (Python's real-backend itest lane can be found and run with
-`--include-itest`, but pytest's output is not a shape attest can parse, so that
-lane stays *not measured* instead of becoming a verdict.) The **plan generator**
-also reads Rust and Go in its reconnaissance and scaffolds for them (`.rs` → cargo
-test, `.go` → go test), but the readiness checker stops at the language boundary:
-on a Rust or Go module it exits with code 2 and says that only TS/JS/Python is
-implemented, rather than reporting on a module it cannot see.
-
-**What it is not.** It is not a "can we ship" referee, and it does not replace
-the tools you already have:
-
-| You already know | Where attest differs |
-| --- | --- |
-| A coverage badge (Codecov, SonarCloud) | attest **drives your repo's own coverage gate** and reports the number your CI already produces; only when a repository has no gate of its own does attest measure coverage itself, as a fallback |
-| An AI-written test plan | attest pins every invariant to a test case **that really exists in your repo**, and when it cannot infer your test framework it refuses to scaffold and tells you (`--framework` is the way out) |
-| "I asked a chatbot whether this looks done" | attest **runs** the checks and prints the commands it ran: every verdict is re-runnable by you |
-| A checklist in a PR comment | attest's report is reproducible: one command, same input, same output |
-
-## The two commands
-
-<div align="center">
-  <img alt="attest's two lines: line A writes the requirement test plan (req_plan.py new → fill the invariants and the decision-point ownership → scaffold + check), line B verifies the delivery (readiness.py runs the target repository's own test lane, coverage gate and reconciliation script, then reports four kinds of evidence)"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-flow.en.svg"
-       width="100%">
-</div>
-
-**Line A writes the plan** — `skills/attest/scripts/req_plan.py`:
-
-| Step | Command | What it does |
-| --- | --- | --- |
-| 1 | `new <feature> --repo . --module src/x` | Scans the module: the helpers it already has, the stores it touches, your test lanes, and the decision points in the code |
-| 2 | *fill the plan* | Write the invariants and the coverage matrix; pin each one to a real test case |
-| 3 | `upgrade <plan> --repo .` | Re-granularises the plan: one row per decision point, with three columns to fill — which invariant owns it, which case proves it, or why it needs no test |
-| 4 | `assign <plan> --repo . --limit 30` | Hands out the decision points still to be answered, as a JSONL worklist (that is what it does by default); `--apply answers.jsonl` checks the answers and writes them back |
-| 5 | `scaffold <plan> --repo .` | Writes the test files the plan asks for, in your conventions; the assertions are left as TODO for you to fill |
-| 6 | `check <plan> --repo .` | Verifies every pin: does the file exist, does the case exist, is the invariant covered |
-| 7 | `reconcile <plan> --repo .` | Generates the cross-store reconciliation script from the plan's data-consistency section — the table and collection names come from the plan, and the slots that are still empty make the script refuse to run, so it cannot silently pass |
-| 8 | `baseline <plan> --repo .` | Generates the baseline-comparison script from the same section — the same contract: empty slots refuse to run, and the plan's original text is kept for the agent to fill from |
-
-Step 4 is what makes the three columns fillable by an agent instead of by hand: in
-its default mode `assign` hands out each decision point's code excerpt, the
-candidate test files and the plan's own invariants; `--apply` takes the answers
-back and writes them in. Anything that does not check out — an invariant that is
-not in the list, a waiver that says nothing, a pin to a case that does not exist
-— is rejected and left for a human.
-
-**Line B verifies the delivery** — `skills/attest/scripts/readiness.py`:
-`readiness.py <module> --repo .` runs your repository's own test lane, coverage
-gate, reconciliation script and schema queries, then prints the four kinds of
-evidence and one exit code. `--plan <plan>` adds the decision-point criteria;
-without it those three are reported as *not measured*, not as passed.
-
-**Nobody has to be in the loop.** An agent that reads the requirement can drive
-both lines end to end: derive the invariants from the requirement, fill the plan
-in batches with `assign`, write the assertions that `scaffold` leaves as TODO,
-confirm the plan (its confirmation section accepts an agent, and the report says who
-confirmed it), claim the eight items this tool does not judge, and run the
-readiness check. The report ends with a **delivery precondition** summary — the
-evidence is green, the plan is confirmed, and nothing is unclaimed — which is
-what "may go into the delivery pipeline" means. It is a summary, not another
-criterion: the criteria count and the exit code do not change.
-
-## The fault lane
-
-A coverage number says the code ran. It does not say what happens when the
-database refuses the connection, the downstream times out, or a write fails
-halfway. `--fault-lane` turns that open question into evidence: it reads the
-fault points your plan declares, injects them one at a time into your
-repository's own aggregate test command, and compares each run against a
-no-injection baseline.
-
-<div align="center">
-  <img alt="attest's fault lane: the plan's fault-policy section compiles into a spec, the patch is loaded into the target repository's own test process, one baseline run with no injection is compared against one full run per fault point, and the observation log turns each injection into evidence for five criteria"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/fault-lane.en.svg"
-       width="100%">
-</div>
-
-Three things the lane is deliberate about:
-
-- **One fault at a time.** A red run names the fault that caused it; two faults
-  injected together cannot be told apart.
-- **In-process interception, so the evidence is medium strength.** What gets
-  injected is a *fake* fault, not a real network outage or a stopped container,
-  and every line of the report names the method. Tolerating an injected fault is
-  evidence about your degradation path, not proof that the system survives a
-  real incident.
-- **Explicit opt-in.** It costs one baseline run plus one full run per fault
-  point. Without the flag the three measured criteria are *not measured* rather
-  than passed.
-
-The five criteria it feeds are listed with their measurement in
-[What it measures](#what-it-measures).
-
-## Install
-
-```bash
-npx skills add mcgrapeng/attest
-```
-
-Three ways in, pick the one that matches you:
-
-| You want to… | Do this |
-| --- | --- |
-| Use it inside your agent | `npx skills add mcgrapeng/attest`: the skills CLI copies the skill into `.agents/skills/attest/` and detects which agent you run. No clone, no Python |
-| Keep the repository | `git clone … && python3 install.py`: symlinks the skill into `~/.agents/skills/attest` and the agent directories |
-| Just run it once | `python3 ~/.agents/skills/attest/scripts/readiness.py <module path> --repo <repo root>` |
-
-Those two routes leave the skill in different places: the skills CLI copies it
-into the project (`.agents/skills/attest/`), `install.py` symlinks it into your
-home (`~/.agents/skills/attest/`). That command is the home path; from the skills
-CLI, use `.agents/skills/attest/scripts/readiness.py` instead.
-
-From a clone (this repository is the source of truth):
+Or keep the repository and install the slash commands:
 
 ```bash
 git clone https://github.com/mcgrapeng/attest.git && cd attest
 python3 install.py
 ```
 
-The installer symlinks the skill directory (`skills/attest/`) to
-`~/.agents/skills/attest`, then symlinks that entry into `~/.claude/skills/`,
-`~/.codex/skills/` and `~/.config/opencode/skills/`. An existing symlink with the
-same name is replaced (the script says so); if the target path is a **real
-directory** the script skips it and never deletes user data. Uninstall with
-`python3 install.py --uninstall`: symlinks only. On Windows `os.symlink` may
-need administrator rights or developer mode.
+The installer symlinks the skill into `~/.agents/skills/attest` and the agent
+directories, and links the eight slash commands into each agent's command
+directory. Python 3.11+ and nothing else: the tool has **no third-party
+dependencies**, and it drives your repository's own toolchain (node, pytest, …)
+rather than installing one of its own.
 
-Python 3.11+ and nothing else: the tool has **no third-party dependencies**,
-and it drives your repository's own toolchain (node, pytest, …) rather than
-installing one of its own.
+Those two routes leave the skill in different places: the skills CLI copies it
+into the project (`.agents/skills/attest/`), `install.py` symlinks it into your
+home (`~/.agents/skills/attest/`). The command above is the home route; from the
+skills CLI, use `.agents/skills/attest/scripts/readiness.py`.
 
-Then, against any repository:
+## Slash commands
+
+`install.py` links eight commands into every agent's command directory — the
+same eight files, four destinations.
+
+| Command | What it does | Cost |
+| --- | --- | --- |
+| `/attest-check <plan>` | Checks every pin in the plan — file exists, case exists, dimension answered | ~0.1s |
+| `/attest-readiness <module>` | The readiness verdict: 25 criteria, each with evidence or the reason it could not be measured | ~1s |
+| `/attest-full <module>` | The same, with reproducibility, mutation strength and the fault lane switched on | ~2.5s |
+| `/attest-new <feature>` | Generates a plan skeleton: storage inventory, existing helpers, test lanes, decision points | ~1s |
+| `/attest-plan <feature>` | The whole plan chain: skeleton → invariants → decision points → scaffold → check | minutes |
+| `/attest-scaffold <plan>` | Generates the test skeleton from the plan (assertions left as TODO) | ~1s |
+| `/attest-drift <plan>` | Cross-store reconciliation: generates the script, or runs the one you have | seconds |
+| `/attest-verify <module>` | Reverse verification: injects a known defect and checks the criteria go red | minutes |
+
+**The daily loop is two commands.** `/attest-check` after you touch the plan,
+`/attest-full` before you push.
 
 ```bash
-python3 ~/.agents/skills/attest/scripts/readiness.py <module path> --repo <repo root>
+# ~2.5 seconds, 25 criteria, twelve of them measured
+python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
+  --plan <plan file> --repeat 3 --mutation-check --fault-lane
 ```
+**`--repeat 3` and `--mutation-check` are almost free** — one extra second buys
+ten measured criteria that are otherwise *not measured* on every single run.
 
 ### In CI
 
@@ -285,32 +214,74 @@ read the module, and the action fails the job whatever `strict` is set to.
 Install the repository's own dependencies before the action runs: attest runs
 the repository's own test command.
 
-## Command-line flags
+## What it measures
 
-The switches you are most likely to need:
+The tool prints all 25 criteria in Chinese; the names below are the English
+names for the same 25, one-to-one (the mapping is in
+[references/criteria.md](skills/attest/references/criteria.md)). **Measured**
+means attest ran something; **static signal** means it read the source, and a
+static signal can never carry a pass on its own.
 
-| Flag | What it does |
+The last three criteria are one mechanism seen from three sides: **reconciliation
+in both directions**, between the plan and the code, and between the decision
+points and the invariants. Each side of each reconciliation is written by one
+party and derived by the other, so a gap on either side is named in the report.
+
+| Criterion | How attest measures it |
 | --- | --- |
-| `--plan <file>` | The requirement test plan to compare against. **Without it the three decision-point criteria are skipped**, not passed |
-| `--database-url <url>` | The PostgreSQL to read the schema from, when it is not the default |
-| `--test-tenant <name>` | A tenant that is **not** production data. Repeat it for every test tenant, or the reconciliation counts them as drift |
-| `--include-itest` | Include the repository's real-backend itest lane in the measurement (it needs PostgreSQL and the vector store, and it is slow) |
-| `--json` | The same report, machine-readable: every check plus the verdict counters |
-| `--dry-run` | List the repository scripts that *would* run, and run nothing |
-| `--min-line-coverage`, `--min-branch-coverage` | Fallback coverage bars, used only when the repository has no coverage gate of its own |
-| `--mutation-check` | Break the source and check that the tests catch it (copies your code first, so your tree is untouched) |
-| `--fault-lane` | Run the aggregate fault lane: one no-injection baseline plus one full run of your repository's own aggregate test command per fault point declared in the plan's fault-policy section. **Explicit opt-in** — it costs fault points + 1 full test runs, and without it the three fault criteria are *not measured* and do not block |
-| `--self-check` | Reverse verification: inject a known defect into a copy and prove the criteria turn red (your repository is not touched) |
+| tests green | **Measured.** Runs the module's tests with the repo's own command; only assertion failures count — a setup error means the environment was not ready, not that the code is wrong |
+| the test result is reproducible | **Measured.** Runs the same lane more than once and compares the verdicts: a suite that passes once and fails once is flaky, and the unstable cases are named (`--repeat 2`) |
+| the failure says what was expected | **Measured.** Checks the failures that really happened: a failure that does not carry the expected value and the actual value is reported, because otherwise finding the defect means reading the source |
+| core logic is covered | **Measured.** Drives the repo's own coverage gate; `--min-line-coverage` is only for repositories that have no gate |
+| the tests can find defects | **Measured.** Breaks the source on purpose: red means the suite caught it, still green means this suite cannot find this class of defect (`--mutation-check`) |
+| schema is basically compliant | **Measured.** Queries the PostgreSQL catalog: primary key, unique constraint, tenant column, RLS+FORCE, timestamps with a timezone. Single-tenant modules, global config tables and append-only tables are exempt from the tenant column and the unique constraint |
+| data agrees across stores | **Measured.** Runs the module's own reconciliation script and judges the drift per tenant kind; the field-level comparison is part of this one |
+| data matches the baseline | **Measured.** Runs the repo's own baseline script and parses the metric differences |
+| the pin has discriminating power | **Measured.** Breaks the source at the pinned point and runs the pinned case: red means the pin kills this class of defect, still green means it does not |
+| requirement is covered | **Static signal.** Reads the plan and the test files: every invariant's pin points at a case that really exists |
+| vector collection attributes agree | **Static signal.** Whether one collection's dimension, metric and partition key agree across its call sites |
+| test hygiene | **Static signal.** Fixed waits (a source of flakiness) and database writes without cleanup (a source of leftovers). A test file that really does not write to a database declares it — `/* attest:no-db-writes reason="…" */` — and the reason shows up in the report |
+| every export is referenced by a test | **Static signal.** Exported functions and classes with zero references in the tests are named |
+| not over-abstracted | **Static signal.** Exported symbols with almost no call sites anywhere in the repository |
+| no reinvented wheels | **Static signal.** Same-named implementations elsewhere in the repository |
+| uses mainstream open-source libraries | **Static signal.** The module's real dependency list, with path aliases and the standard library excluded |
+| assertion oracles are independent | **Static signal.** Assertions whose expected value comes from the system under test |
+| the plan matches the machine-derived decision points | **Static signal.** The decision points are reverse-derived from the source and compared with the plan in both directions |
+| the decision points are covered | **Static signal.** Every high-risk decision point has an owning invariant or a written exemption, and the pin really exists |
+| every invariant reaches a decision point | **Static signal.** The other direction of the same reconciliation: every invariant has at least one decision point claiming it — one with none is only pinned by a single test case. A composite invariant that has no claiming decision point by nature can be exempted in the plan with `<!-- attest:invariant-exempt I3 reason="…" -->`; the exemption needs a real reason and is reported, never silent |
+| error paths never exercised | **Static signal.** Error-handling blocks extracted from the source, compared against line-level coverage: a block whose every line is uncovered was never reached by any test. Reported as a warning with the positions; a block that writes, changes state or decides authorisation is counted separately |
+| error handling has no observability | **Static signal.** An error-handling block with no log, report or metric call inside it is named; the ones that were also never exercised are counted separately |
+| dependency failure is tolerated | **Measured.** Injects one fault at a time into your repository's own aggregate test command and compares against a no-injection baseline: baseline green and still green means tolerated, baseline green and red means a blocking item. Attribution never reads the failure text |
+| fault behaviour is asserted | **Measured.** The test called the assertion entry point for the injected fault (`globalThis.__attest_assert_fault('F1')` / `builtins.__attest_assert_fault('F1')`). Tolerated but not asserted is a warning, not a blocker |
+| no half-written state after a fault | **Measured.** The plan names the table and how residual state is judged (`count` or `column:<col>=<values>`); the row counts before and after the injection come from the test lane's own database connection, and the report says which database was queried |
 
-Three more switches belong to the decision-point engine (the fourth, `--plan`, is
-above). None of them can turn a red into a green: a missing capability degrades
-to a warning or to *not measured*.
+## How it compares
 
-| Flag | What it does |
-| --- | --- |
-| `--discriminating {auto,off,quick,full}` | Whether to break the source at each pin and check that the pinned test case catches it. `auto` runs it only for decision-point-grained plans, `off` skips it, `quick`/`full` widen the sample (expensive) |
-| `--analysis-backend {auto,b1,b2,l2}` | How the decision points are derived. `auto` uses the TypeScript AST when it is available; `l2` forces the lexical fallback, which **downgrades the three criteria to warnings** — a missing capability never reports green |
-| `--lenient` | Warn only: every red from the three decision-point criteria becomes a warning |
+| | Coverage dashboard | Linter | AI test-plan generator | Mutation testing | Requirement traceability | **attest** |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Tells you the code ran | yes | — | — | — | — | **yes** |
+| Tells you an assertion would fail | — | — | maybe | yes | — | **yes** |
+| Tells you a pin points at a case that exists | — | — | maybe | — | yes | **yes** |
+| Tells you **not measured**, and why | — | — | — | — | — | **yes** |
+| Uses **your** thresholds | — | partly | — | — | — | **yes** |
+| Cross-store data drift | — | — | — | — | — | **yes** |
+| Injects faults into your own suite | — | — | — | — | — | **yes** |
+| Verdict instead of evidence | — | partly | yes | — | — | **never** |
+| Writes into your repository | no | no | yes | yes | yes | **no** |
+| Third-party dependencies | varies | varies | varies | huge | varies | **none** |
+
+attest does not replace your coverage dashboard — it reads it, and drives your
+own gate. It does not replace your linter; the checks a linter does better
+(static smells, style, dependency policy) are not its business. It is not a
+mutation-testing tool that reports a score: how many mutants have to die is
+your project's threshold, not attest's call.
+
+**What it does not settle.** A pin proves that a behaviour contract hangs on a
+test case that exists. It does not prove that the contract is the right reading
+of the requirement. Requirement understanding, product behaviour, performance,
+security, availability, operational readiness, concurrency correctness and
+behaviour at scale are out of scope by design: the report lists all eight every
+time and asks who owns each one.
 
 ## The report
 
@@ -360,53 +331,6 @@ level is L3 (backend B2, from global-npm); the discrimination self-check is
 
 That gap line is the point: a high-risk decision point that **no invariant
 owns and no exemption explains**.
-
-## What it measures
-
-The tool prints all 25 criteria in Chinese; the names below are the English
-names for the same 25, one-to-one (the mapping is in
-[references/criteria.md](skills/attest/references/criteria.md)). **Measured**
-means attest ran something; **static signal** means it read the source, and a
-static signal can never carry a pass on its own.
-
-The last three criteria are one mechanism seen from three sides: **reconciliation
-in both directions**, between the plan and the code, and between the decision
-points and the invariants. Each side of each reconciliation is written by one
-party and derived by the other, so a gap on either side is named in the report.
-
-<div align="center">
-  <img alt="attest's two-way reconciliation: the plan's decision-point list against the decision points derived from the code, high-risk decision points against the invariants that claim them, and invariants against the decision points that claim them — each side marked human-written or machine-derived"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/reconcile-2way.en.svg"
-       width="100%">
-</div>
-
-| Criterion | How attest measures it |
-| --- | --- |
-| tests green | **Measured.** Runs the module's tests with the repo's own command; only assertion failures count — a setup error means the environment was not ready, not that the code is wrong |
-| the test result is reproducible | **Measured.** Runs the same lane more than once and compares the verdicts: a suite that passes once and fails once is flaky, and the unstable cases are named (`--repeat 2`) |
-| the failure says what was expected | **Measured.** Checks the failures that really happened: a failure that does not carry the expected value and the actual value is reported, because otherwise finding the defect means reading the source |
-| core logic is covered | **Measured.** Drives the repo's own coverage gate; `--min-line-coverage` is only for repositories that have no gate |
-| the tests can find defects | **Measured.** Breaks the source on purpose: red means the suite caught it, still green means this suite cannot find this class of defect (`--mutation-check`) |
-| schema is basically compliant | **Measured.** Queries the PostgreSQL catalog: primary key, unique constraint, tenant column, RLS+FORCE, timestamps with a timezone. Single-tenant modules, global config tables and append-only tables are exempt from the tenant column and the unique constraint |
-| data agrees across stores | **Measured.** Runs the module's own reconciliation script and judges the drift per tenant kind; the field-level comparison is part of this one |
-| data matches the baseline | **Measured.** Runs the repo's own baseline script and parses the metric differences |
-| the pin has discriminating power | **Measured.** Breaks the source at the pinned point and runs the pinned case: red means the pin kills this class of defect, still green means it does not |
-| requirement is covered | **Static signal.** Reads the plan and the test files: every invariant's pin points at a case that really exists |
-| vector collection attributes agree | **Static signal.** Whether one collection's dimension, metric and partition key agree across its call sites |
-| test hygiene | **Static signal.** Fixed waits (a source of flakiness) and database writes without cleanup (a source of leftovers). A test file that really does not write to a database declares it — `/* attest:no-db-writes reason="…" */` — and the reason shows up in the report |
-| every export is referenced by a test | **Static signal.** Exported functions and classes with zero references in the tests are named |
-| not over-abstracted | **Static signal.** Exported symbols with almost no call sites anywhere in the repository |
-| no reinvented wheels | **Static signal.** Same-named implementations elsewhere in the repository |
-| uses mainstream open-source libraries | **Static signal.** The module's real dependency list, with path aliases and the standard library excluded |
-| assertion oracles are independent | **Static signal.** Assertions whose expected value comes from the system under test |
-| the plan matches the machine-derived decision points | **Static signal.** The decision points are reverse-derived from the source and compared with the plan in both directions |
-| the decision points are covered | **Static signal.** Every high-risk decision point has an owning invariant or a written exemption, and the pin really exists |
-| every invariant reaches a decision point | **Static signal.** The other direction of the same reconciliation: every invariant has at least one decision point claiming it — one with none is only pinned by a single test case. A composite invariant that has no claiming decision point by nature can be exempted in the plan with `<!-- attest:invariant-exempt I3 reason="…" -->`; the exemption needs a real reason and is reported, never silent |
-| error paths never exercised | **Static signal.** Error-handling blocks extracted from the source, compared against line-level coverage: a block whose every line is uncovered was never reached by any test. Reported as a warning with the positions; a block that writes, changes state or decides authorisation is counted separately |
-| error handling has no observability | **Static signal.** An error-handling block with no log, report or metric call inside it is named; the ones that were also never exercised are counted separately |
-| dependency failure is tolerated | **Measured.** Injects one fault at a time into your repository's own aggregate test command and compares against a no-injection baseline: baseline green and still green means tolerated, baseline green and red means a blocking item. Attribution never reads the failure text |
-| fault behaviour is asserted | **Measured.** The test called the assertion entry point for the injected fault (`globalThis.__attest_assert_fault('F1')` / `builtins.__attest_assert_fault('F1')`). Tolerated but not asserted is a warning, not a blocker |
-| no half-written state after a fault | **Measured.** The plan names the table and how residual state is judged (`count` or `column:<col>=<values>`); the row counts before and after the injection come from the test lane's own database connection, and the report says which database was queried |
 
 ## Where the line is
 
@@ -470,44 +394,51 @@ Every number in this repository comes from a command you can re-run: **58 / 58**
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:
 
-- **Trigger recall is 0.889 on the machines where it was measured** (measured over
-  the samples with a wide enough measurement window): that number is about the
-  competition on that machine, not about the description. Older records said 0.5,
-  and most of that gap was **the measurement, not the description** — across 20
-  queries, 16 of the "did not trigger" results were the model still exploring the
-  repository when `--max-turns` cut it off. Any citation of a recall number has to
-  carry the `--max-turns`, the timeout, and whether it is the all-samples or the
-  judged-samples figure.
-- **Windows is not verified end to end.** The runtime and the installer are
-  cross-platform; the repo's own dev scripts need bash.
-- **The self-check copy has no `node_modules`** by default; `--self-check-deps`
-  symlinks them in.
-
-attest has also been run against five public repositories — **including verdicts
-that made the tool look wrong**. That report left the repository together with
-the other internal documents, and is still in the git history.
+- The readiness checker implements **TS/JS and Python**. Rust and Go are read by
+  the plan generator and stop there — on a Rust or Go module the readiness
+  checker exits with code 2 and says so, rather than reporting on a module it
+  cannot see.
+- pytest's output is not a shape attest can parse, so Python's real-backend itest
+  lane stays *not measured* instead of becoming a verdict.
+- The mutation engine has seven operators and touches comparison operators and
+  `in`. That is narrow on purpose; the plan is to borrow mature operators from
+  `stryker-mutator` while keeping the execution framework in-house.
 
 ## FAQ
 
-**What do I need to run it?**
+<details>
+<summary><b>What do I need to run it?</b></summary>
+
 Python 3.11+ and nothing else. attest has no third-party dependencies: it drives
 your repository's own toolchain (node, pytest, …) instead of installing one of
 its own. The target repository needs its own dependencies installed, because
 attest runs that repository's test command.
 
-**My test script is compound (`xo && c8 node --test … && tsc`). Does attest cope?**
+</details>
+
+<details>
+<summary><b>My test script is compound (<code>xo &amp;&amp; c8 node --test … &amp;&amp; tsc</code>). Does attest cope?</b></summary>
+
 Yes. It splits the script and runs the component that actually invokes a test
 runner, with your file appended there. If it cannot tell which component runs
 the tests, it says so instead of guessing.
 
-**What does exit code 1 mean in my CI?**
+</details>
+
+<details>
+<summary><b>What does exit code 1 mean in my CI?</b></summary>
+
 Either a measured criterion is below the bar, or a key criterion could not be
 measured at all. The GitHub Action does not fail the job on it by default
 (`strict: false`); with `strict: true` it does. In `--self-check` mode a third
 case exists: the reverse verification failing is about the tool, not your
 module, and attest says so in its own words.
 
-**Does attest write to my repository?**
+</details>
+
+<details>
+<summary><b>Does attest write to my repository?</b></summary>
+
 It reads your repository and runs your scripts. The plan commands write **the plan
 file** — `new` creates it, `upgrade` and `assign --apply` rewrite it —
 `req_plan.py scaffold` writes test files under `--out-dir` (which defaults to the
@@ -517,12 +448,20 @@ into a temporary directory first, and `--fault-lane` copies its injection patch 
 a temporary directory and deletes it when the lane finishes — none of the three
 writes into your repository.
 
-**Does it replace my coverage dashboard?**
+</details>
+
+<details>
+<summary><b>Does it replace my coverage dashboard?</b></summary>
+
 No, it reads it. attest drives your repository's own coverage gate and reports
 the number your CI already produces; with no gate of its own, it measures
 coverage itself as a fallback.
 
-**Can it fill the plan for me?**
+</details>
+
+<details>
+<summary><b>Can it fill the plan for me?</b></summary>
+
 The three columns of a decision-point plan are a judgment call, and attest does
 not make it for you. But `req_plan.py assign` makes it fillable in batches: it
 hands out the open decision points as a JSONL worklist, and writes the answers
@@ -530,24 +469,20 @@ back after checking each one — an invariant that is not in the plan, a waiver
 that says nothing, or a pin to a case that does not exist is rejected and left
 for a human.
 
-**Is this maintained?**
+</details>
+
+<details>
+<summary><b>Is this maintained?</b></summary>
+
 It is released, versioned, and the changes to it are published:
-[CHANGELOG.md](CHANGELOG.md).
+[CHANGELOG.md](CHANGELOG.md). Security policy: [SECURITY.md](SECURITY.md).
+
+</details>
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the gates a pull request has
-to pass, and where outside help is worth the most. Security reports go to
-[SECURITY.md](SECURITY.md), not to the issue tracker; everyone participating
-follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT.
-
----
-
-<div align="center">
-<sub>Read this page in another language: <a href="README.zh-CN.md">中文</a> ·
-The two pages are one page: same sections, same order, same numbers.</sub>
-</div>
+MIT — see [LICENSE](LICENSE).

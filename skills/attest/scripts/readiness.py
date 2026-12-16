@@ -51,6 +51,7 @@ from error_blocks import extract_error_blocks  # noqa: E402
 import fault_inject  # noqa: E402
 import module_names  # noqa: E402
 from module_names import module_tokens  # noqa: E402
+import compare  # noqa: E402
 import mutation_check  # noqa: E402
 import proc_env  # noqa: E402
 import redact  # noqa: E402
@@ -5468,6 +5469,20 @@ def run_readiness(args) -> int:
     # 期望值与实际值」，那里靠 expected/actual/got 这些词，不能碰。
     n_redacted = _redact_checks(checks)
 
+    # ---- 与上次对比（可选）----
+    # 判据是静态的，**趋势才是日常要的东西**。快照就是上一份
+    # `readiness.py --json` 的输出 —— 不新增任何输出格式。
+    cmp_result = None
+    if getattr(args, "compare", None):
+        try:
+            before_snap = compare.load_snapshot(args.compare)
+        except ValueError as e:
+            print(f"::error::{e}", file=sys.stderr)
+            return 2
+        after_snap = compare.snapshot_from_dicts(
+            m.path, [c.__dict__ for c in checks])
+        cmp_result = compare.compare(before_snap, after_snap)
+
     # ---- 结论：证据分层 + 三档，不用"达到交付条件"这种裁决措辞 ----
     # 为什么不是裁决：工具掌握的是"11 条机械判据的实测状态"，不是"这个模块能不能
     # 交付客户"。那两者之间隔着一整层未言明的推理（需求是否被正确理解、性能、安全、
@@ -5497,6 +5512,8 @@ def run_readiness(args) -> int:
             "decision_points": dpe_acc,
             "alignment": dpe_align,
             "discriminating": dpe_disc,
+            # 与上次的对比（可选）—— 机器可读的变化清单
+            "comparison": (cmp_result.to_dict() if cmp_result else None),
             "conclusion": {
                 "blocking": len(fails),
                 "needs_human": len(warns),
@@ -5534,6 +5551,10 @@ def run_readiness(args) -> int:
     _print_section("静态信号（不能单独支撑「通过」）",
                    [c for c in checks if c.evidence_kind == "static"])
     _print_section("未实测", [c for c in checks if c.evidence_kind == "untested"])
+
+    # 与上次的对比 —— 放在结论行**之前**：先看变化，再看现在怎么样。
+    if cmp_result is not None:
+        print(compare.render(cmp_result))
 
     selfcheck_failed = False
     if getattr(args, "self_check", False):
@@ -5658,6 +5679,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--database-url", default=None,
                     help="PG 连接串（默认取 POSTGRES_URL）")
     ap.add_argument("--json", action="store_true", help="机器可读输出")
+    ap.add_argument("--compare", default=None, metavar="上次.json",
+                    help="与上一次的 readiness.py --json 输出对比 —— "
+                         "报出哪些判据变好、变差、新暴露、信号丢了")
     ap.add_argument("--verbose", action="store_true", help="打印测试原始输出")
     ap.add_argument("--test-tenant", action="append", default=[],
                     help="声明测试租户（可重复；精确名或前缀）—— "

@@ -192,6 +192,7 @@ python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> --dry-run
 | --- | --- |
 | `--plan <文件>` | 把需求测试计划一起核（需求覆盖到位那条） |
 | `--json` | 机器可读输出（checks + conclusion 段） |
+| `--compare <上次.json>` | 与上一次的 `--json` 输出对比，报出哪些判据变好、变差、新暴露、**信号丢了**（快照文件读不了 ⇒ 退出码 2） |
 | `--dry-run` | 只列将要执行的仓库脚本，不执行 |
 | `--self-check` | 反向验证：往**副本**里注入一个已知缺陷，证明判据会翻红（不改你的仓库） |
 | `--include-itest` | 把真后端（itest）车道并进来（要连 PG + 向量库，慢） |

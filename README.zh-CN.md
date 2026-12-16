@@ -5,7 +5,7 @@
   </picture>
   <p><strong>把「这个模块能不能交付？」从一个覆盖率百分比，变成一份可机读、可核对、可审计的证据清单。</strong></p>
   <p>它从不输出裁决，只输出证据 —— 并点名那八项它拒绝判定的事。</p>
-  <p><sub>25 条判据 · 四档证据 · 8 个斜杠命令 · 八项拒绝判定</sub></p>
+  <p><sub>25 条判据 · 四档证据 · 9 个斜杠命令 · 八项拒绝判定</sub></p>
 </div>
 
 <div align="center">
@@ -102,7 +102,7 @@ CI 变绿告诉你**套件通过了**。
 
 **为日常而生**
 
-- **8 个斜杠命令** —— `/attest-check`、`/attest-readiness`、`/attest-full`、`/attest-new`、`/attest-plan`、`/attest-scaffold`、`/attest-drift`、`/attest-verify`。[快速开始](#斜杠命令)。
+- **9 个斜杠命令** —— `/attest-check`、`/attest-readiness`、`/attest-full`、`/attest-new`、`/attest-plan`、`/attest-scaffold`、`/attest-drift`、`/attest-verify`。[快速开始](#斜杠命令)。
 - **默认档 1 秒**。那些「很贵」的开关多花约 1 秒，不是一杯咖啡的工夫。
 - **零第三方依赖** —— Python 3.11+ 就够了。它驱动你的工具链，而不是自己装一套。
 - **没有遥测、没有账号、没有服务。** 它跑在你自己的机器上。
@@ -128,7 +128,7 @@ git clone https://github.com/mcgrapeng/attest.git && cd attest
 python3 install.py
 ```
 
-安装器把 skill 软链到 `~/.agents/skills/attest` 与各 agent 目录，并把 8 个斜杠命令
+安装器把 skill 软链到 `~/.agents/skills/attest` 与各 agent 目录，并把 9 个斜杠命令
 链到每个 agent 的命令目录。Python 3.11+ 就够了：工具**没有第三方依赖**，
 它驱动你仓库自己的工具链（node、pytest…），而不是自己装一套。
 
@@ -138,20 +138,22 @@ python3 install.py
 
 ## 斜杠命令
 
-`install.py` 把 8 个命令链到每个 agent 的命令目录 —— 同一批 8 个文件，4 个目的地。
+`install.py` 把 9 个命令链到每个 agent 的命令目录 —— 同一批 9 个文件，4 个目的地。
 
 | 命令 | 做什么 | 耗时 |
 | --- | --- | --- |
 | `/attest-check <计划>` | 核对计划里每一个钉 —— 文件在不在、用例在不在、维度答没答 | ~0.1 秒 |
 | `/attest-readiness <模块>` | 就绪度判定：25 条判据，每条给证据或给「为什么测不了」 | ~1 秒 |
 | `/attest-full <模块>` | 同上，但把可复现性、变异强度、故障车道都打开 | ~2.5 秒 |
+| `/attest-compare <模块>` | 与上次快照比：哪些变好、变差、新暴露、信号丢了 | ~1 秒 |
 | `/attest-new <需求名>` | 生成计划骨架：存储清单、已有 helper、测试车道、判定点 | ~1 秒 |
 | `/attest-plan <需求名>` | 计划的整条链：骨架 → 不变式 → 判定点 → 骨架生成 → 核对 | 分钟级 |
 | `/attest-scaffold <计划>` | 从计划生成测试骨架（断言留 TODO） | ~1 秒 |
 | `/attest-drift <计划>` | 跨存储对账：生成脚本，或跑你已有的那个 | 秒级 |
 | `/attest-verify <模块>` | 反向验证：注入一个已知缺陷，看判据会不会翻红 | 分钟级 |
 
-**日常循环就两个命令**：改完计划跑 `/attest-check`，推之前跑 `/attest-full`。
+**日常循环就两个命令**：改完计划跑 `/attest-check`，推之前跑 `/attest-full` ——
+想知道上次改动到底有没有帮助时，跑 `/attest-compare`。
 
 ```bash
 # ~2.5 秒，25 条判据，其中 12 条是实测
@@ -292,6 +294,27 @@ linter；linter 做得更好的那部分（代码味道、风格、依赖策略�
 `--json` 给同一份东西的机器可读版（判据 + 结论计数）。`--dry-run` 只列出**会**跑哪些
 仓库脚本，什么都不执行。
 
+**`--compare` 把它变成趋势仪。** 每次跑完存一份快照，之后跟上次比：
+
+```bash
+# 跑一次：存快照
+python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
+  --json > last.json
+
+# 之后每次：变了什么？
+python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
+  --compare last.json
+```
+
+它把四种变化分开说 —— 混在一起会骗人：
+
+| 变化 | 意思 |
+| --- | --- |
+| **变好** | 证据变硬了 —— 静态信号变成了实测通过 |
+| **变差** | 证据变弱了。要紧的是 `fail → untested`：上次报出来的阻塞项，这次报「未实测」—— 看着像进步，实际是**问题还在、只是你不再看它了** |
+| **新暴露** | 上次没测到，这次测到了。代码没变差 —— 是**测量开始工作了** |
+| **判据增删** | 判据集合变了，两次跑的不是同一批 |
+
 带上 `--plan`，报告会多出一节**判定点覆盖** —— 从源码反推出来的判定点，跟计划自己
 列的那些对账：
 
@@ -346,7 +369,7 @@ linter；linter 做得更好的那部分（代码味道、风格、依赖策略�
 **在维护中，已发 `v0.1.39`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
-仓库里的每个数字都来自一条你能重跑的命令：**58 / 58** 回归套件、**13 / 13** 黄金 fixture、
+仓库里的每个数字都来自一条你能重跑的命令：**59 / 59** 回归套件、**13 / 13** 黄金 fixture、
 **9 / 9** 行为 eval、allowlist 之外 **0** 条安全发现。
 
 已知缺口，全文在 [CHANGELOG.md](CHANGELOG.md)。最要紧的三条：

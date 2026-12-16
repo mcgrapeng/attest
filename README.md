@@ -5,7 +5,7 @@
   </picture>
   <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
   <p>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</p>
-  <p><sub>25 criteria · 4 kinds of evidence · 8 slash commands · 8 things it refuses to judge</sub></p>
+  <p><sub>25 criteria · 4 kinds of evidence · 9 slash commands · 8 things it refuses to judge</sub></p>
 </div>
 
 <div align="center">
@@ -140,7 +140,7 @@ python3 install.py
 ```
 
 The installer symlinks the skill into `~/.agents/skills/attest` and the agent
-directories, and links the eight slash commands into each agent's command
+directories, and links the nine slash commands into each agent's command
 directory. Python 3.11+ and nothing else: the tool has **no third-party
 dependencies**, and it drives your repository's own toolchain (node, pytest, …)
 rather than installing one of its own.
@@ -152,14 +152,15 @@ skills CLI, use `.agents/skills/attest/scripts/readiness.py`.
 
 ## Slash commands
 
-`install.py` links eight commands into every agent's command directory — the
-same eight files, four destinations.
+`install.py` links nine commands into every agent's command directory — the
+same nine files, four destinations.
 
 | Command | What it does | Cost |
 | --- | --- | --- |
 | `/attest-check <plan>` | Checks every pin in the plan — file exists, case exists, dimension answered | ~0.1s |
 | `/attest-readiness <module>` | The readiness verdict: 25 criteria, each with evidence or the reason it could not be measured | ~1s |
 | `/attest-full <module>` | The same, with reproducibility, mutation strength and the fault lane switched on | ~2.5s |
+| `/attest-compare <module>` | Compares against the last snapshot: what got better, worse, newly surfaced, or lost its signal | ~1s |
 | `/attest-new <feature>` | Generates a plan skeleton: storage inventory, existing helpers, test lanes, decision points | ~1s |
 | `/attest-plan <feature>` | The whole plan chain: skeleton → invariants → decision points → scaffold → check | minutes |
 | `/attest-scaffold <plan>` | Generates the test skeleton from the plan (assertions left as TODO) | ~1s |
@@ -167,7 +168,8 @@ same eight files, four destinations.
 | `/attest-verify <module>` | Reverse verification: injects a known defect and checks the criteria go red | minutes |
 
 **The daily loop is two commands.** `/attest-check` after you touch the plan,
-`/attest-full` before you push.
+`/attest-full` before you push — and `/attest-compare` when you want to know
+whether the last change actually helped.
 
 ```bash
 # ~2.5 seconds, 25 criteria, twelve of them measured
@@ -322,6 +324,28 @@ measured pass nor a static signal — on such a run the three-way split adds up 
 `--json` gives the same thing machine-readably (checks + verdict counters).
 `--dry-run` lists the repo scripts that *would* run, and executes nothing.
 
+**`--compare` turns it into a trend.** Save a snapshot after every run and
+compare against the previous one:
+
+```bash
+# once: keep a snapshot
+python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
+  --json > last.json
+
+# every time after that: what changed?
+python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
+  --compare last.json
+```
+
+It separates four movements, because lumping them together would lie:
+
+| Movement | Meaning |
+| --- | --- |
+| **Better** | The evidence got harder — a static signal became a measured pass |
+| **Worse** | The evidence got weaker. The important case is `fail → untested`: a blocking item that was reported last time is *not measured* this time. That looks like progress; it means the problem is still there and you stopped looking at it |
+| **Newly surfaced** | It was not measured before and it is now. The code did not get worse — the measurement started working |
+| **Criterion added / removed** | The criterion set changed, so the two runs are not the same set |
+
 With `--plan`, the report grows a **decision-point coverage** section — the
 decision points reverse-derived from the source, counted against the plan's own
 list. From the same run: 2 decision points, 1 claimed, 0 waived, 1 gap; the
@@ -389,7 +413,7 @@ than buried in a document:
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
-Every number in this repository comes from a command you can re-run: **58 / 58** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
+Every number in this repository comes from a command you can re-run: **59 / 59** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
 
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:

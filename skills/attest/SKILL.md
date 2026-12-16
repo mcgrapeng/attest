@@ -142,6 +142,7 @@ references/workflow.md。
 | `/attest-check <计划>` | 核对每一个钉（文件、用例名、维度、豁免） | ~0.1s |
 | `/attest-readiness <模块>` | 交付就绪度判定（默认档） | ~1s |
 | `/attest-full <模块>` | 全开档：`--repeat 3 --mutation-check --fault-lane` | ~2.5s |
+| `/attest-compare <模块>` | 与上次快照比：变好 / 变差 / 新暴露 / 信号丢了 | ~1s |
 | `/attest-new <需求名>` | 生成计划骨架 | ~1s |
 | `/attest-plan <需求名>` | 计划全流程（骨架 → 填 → 升级 → 认领 → 生成 → 核对） | 分钟级 |
 | `/attest-scaffold <计划>` | 生成测试骨架（断言留 TODO） | ~1s |

@@ -23,6 +23,10 @@ reports/
 # pi 运行态（机器本地：目标账本与 handoff 状态）
 .pi/
 
+# attest 自己的快照（--snapshot 写的，按模块路径分开）
+# —— 在 attest 自己身上跑 attest 时会生成 ⇒ 与 .omx/ 同类，不入库
+.attest/
+
 # OMX 运行态（机器本地）：目标账本与 handoff 状态不进包
 .omx/
 

@@ -5473,15 +5473,31 @@ def run_readiness(args) -> int:
     # 判据是静态的，**趋势才是日常要的东西**。快照就是上一份
     # `readiness.py --json` 的输出 —— 不新增任何输出格式。
     cmp_result = None
-    if getattr(args, "compare", None):
+    cmp_note = ""
+    compare_spec = getattr(args, "compare", None)
+    compare_path = compare.resolve_snapshot_path(compare_spec, root, m.path)
+    if compare_path is not None:
+        # **首次使用不算错**：默认位置上还没有快照（第一次跑必然如此）⇒
+        # 说一句「没有可比的上次」然后继续 —— 自动化流程（每次 --snapshot
+        # --compare 一起跑）不能被第一次跑打断。
+        # 但**显式指定**的路径不存在 ⇒ 那是打错了 ⇒ 报错退出。
+        is_default = (compare_spec == compare.DEFAULT_SNAPSHOT_MARK)
         try:
-            before_snap = compare.load_snapshot(args.compare)
+            before_snap = compare.load_snapshot(
+                compare_path, missing_ok=is_default)
+        except compare.SnapshotMissing as e:
+            print(f"::error::{e}", file=sys.stderr)
+            return 2
         except ValueError as e:
             print(f"::error::{e}", file=sys.stderr)
             return 2
-        after_snap = compare.snapshot_from_dicts(
-            m.path, [c.__dict__ for c in checks])
-        cmp_result = compare.compare(before_snap, after_snap)
+        if before_snap is None:
+            cmp_note = ("（没有可比的上次快照 —— 这是第一次，"
+                        "这次的已经存下来了，下次就有得比了）")
+        else:
+            after_snap = compare.snapshot_from_dicts(
+                m.path, [c.__dict__ for c in checks])
+            cmp_result = compare.compare(before_snap, after_snap)
 
     # ---- 结论：证据分层 + 三档，不用"达到交付条件"这种裁决措辞 ----
     # 为什么不是裁决：工具掌握的是"11 条机械判据的实测状态"，不是"这个模块能不能
@@ -5501,34 +5517,55 @@ def run_readiness(args) -> int:
     # 静态信号永远不能单独支撑"通过"：没有一条实测判据通过时，不给肯定结论。
     only_static = not passed and not fails
 
+    # ---- 机器可读载荷：--json / 快照 / 对比共用同一份 ----
+    # 为什么要一份：快照就是这份 JSON —— 做成两份就多一个必须同步的分支
+    # （判据字段一改，快照格式就悄悄漂了）。
+    payload = {
+        "module": m.path,
+        "tables": m.tables,
+        "checks": [c.__dict__ for c in checks],
+        # 脱敏了几处凭据 —— 报告会被贴成 PR 评论，得让人知道发生过这事
+        "redacted_secrets": n_redacted,
+        # 三段都是**顶层并列键**，不进 conclusion（规格 §7.4）
+        "decision_points": dpe_acc,
+        "alignment": dpe_align,
+        "discriminating": dpe_disc,
+        # 与上次的对比（可选）—— 机器可读的变化清单
+        "comparison": (cmp_result.to_dict() if cmp_result else None),
+        "conclusion": {
+            "blocking": len(fails),
+            "needs_human": len(warns),
+            "no_signal": len(no_signal),
+            "measured_pass": len(passed),
+            "static_signals": len(static_signals),
+            "fault_points": n_fault_points,
+            "fault_unasserted": n_fault_unasserted,
+            "not_judged": list(NOT_JUDGED),
+            "exit_rule": "有阻塞项，或关键判据（测试是否绿）没测到 ⇒ 退出码 1",
+            # 英文孪生：英文 README 要能**逐字**引用这条规则（人写的中文改写会漂）。
+            "exit_rule_en": ("A blocking item, or a key criterion that could not be "
+                             "measured at all ⇒ exit code 1"),
+        },
+    }
+
+    # ---- 存快照（可选）----
+    # **只有用户显式要时才写盘** —— 默认路径上 attest 仍然不改用户的仓库。
+    # 写的是**机器可读载荷**，不是终端报告：快照要给下一次对比用。
+    snapshot_written = None
+    snapshot_path = compare.resolve_snapshot_path(
+        getattr(args, "snapshot", None), root, m.path)
+    if snapshot_path is not None:
+        try:
+            snapshot_written = str(compare.save_snapshot(
+                snapshot_path, payload))
+        except OSError as e:
+            print(f"::error::快照写不进去：{e}", file=sys.stderr)
+            return 2
+
     if args.json:
-        print(json.dumps({
-            "module": m.path,
-            "tables": m.tables,
-            "checks": [c.__dict__ for c in checks],
-            # 脱敏了几处凭据 —— 报告会被贴成 PR 评论，得让人知道发生过这事
-            "redacted_secrets": n_redacted,
-            # 三段都是**顶层并列键**，不进 conclusion（规格 §7.4）
-            "decision_points": dpe_acc,
-            "alignment": dpe_align,
-            "discriminating": dpe_disc,
-            # 与上次的对比（可选）—— 机器可读的变化清单
-            "comparison": (cmp_result.to_dict() if cmp_result else None),
-            "conclusion": {
-                "blocking": len(fails),
-                "needs_human": len(warns),
-                "no_signal": len(no_signal),
-                "measured_pass": len(passed),
-                "static_signals": len(static_signals),
-                "fault_points": n_fault_points,
-                "fault_unasserted": n_fault_unasserted,
-                "not_judged": list(NOT_JUDGED),
-                "exit_rule": "有阻塞项，或关键判据（测试是否绿）没测到 ⇒ 退出码 1",
-                # 英文孪生：英文 README 要能**逐字**引用这条规则（人写的中文改写会漂）。
-                "exit_rule_en": ("A blocking item, or a key criterion that could not be "
-                                 "measured at all ⇒ exit code 1"),
-            },
-        }, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if snapshot_written:
+            print(f"（快照已存：{snapshot_written}）", file=sys.stderr)
         return 1 if (fails or key_untested) else 0
 
     print(f"\n交付就绪度分析 — {m.path}")
@@ -5555,6 +5592,10 @@ def run_readiness(args) -> int:
     # 与上次的对比 —— 放在结论行**之前**：先看变化，再看现在怎么样。
     if cmp_result is not None:
         print(compare.render(cmp_result))
+    elif cmp_note:
+        print("── 与上次对比 " + "─" * 24)
+        print(f"  {cmp_note}")
+        print()
 
     selfcheck_failed = False
     if getattr(args, "self_check", False):
@@ -5679,9 +5720,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--database-url", default=None,
                     help="PG 连接串（默认取 POSTGRES_URL）")
     ap.add_argument("--json", action="store_true", help="机器可读输出")
-    ap.add_argument("--compare", default=None, metavar="上次.json",
+    ap.add_argument("--compare", nargs="?", const=compare.DEFAULT_SNAPSHOT_MARK,
+                    metavar="上次.json",
                     help="与上一次的 readiness.py --json 输出对比 —— "
-                         "报出哪些判据变好、变差、新暴露、信号丢了")
+                         "报出哪些判据变好、变差、新暴露、信号丢了。"
+                         "不带文件名 ⇒ 用默认位置（<仓库根>/.attest/last.json）")
+    ap.add_argument("--snapshot", nargs="?", const=compare.DEFAULT_SNAPSHOT_MARK,
+                    metavar="文件",
+                    help="把这次的机器可读结果存成快照（下次 --compare 用）—— "
+                         "**显式要求时才写盘**，默认不改你的仓库。"
+                         "不带文件名 ⇒ 存到默认位置（<仓库根>/.attest/last.json）")
     ap.add_argument("--verbose", action="store_true", help="打印测试原始输出")
     ap.add_argument("--test-tenant", action="append", default=[],
                     help="声明测试租户（可重复；精确名或前缀）—— "

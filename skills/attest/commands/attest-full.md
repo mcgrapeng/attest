@@ -15,10 +15,20 @@ SKILL_DIR="$(ls -d ~/.agents/skills/attest .agents/skills/attest \
 [ -n "$SKILL_DIR" ] || { echo "找不到 attest skill —— 先装：npx skills add mcgrapeng/attest"; exit 1; }
 
 python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <仓库根> \
-  --plan <计划文件> --repeat 3 --mutation-check --fault-lane
+  --plan <计划文件> --repeat 3 --mutation-check --fault-lane \
+  --snapshot --compare
 ```
 
 约 2.5 秒（在小仓库上实测；大仓库按测试套件耗时线性放大）。
+
+**`--snapshot --compare` 是自动化的部分**：跑完把这次的机器可读结果存成
+`.attest/<模块路径>.json`，并跟**上一次**存的那份比 —— 于是每次 `/attest-full`
+都会告诉你「这次改动让哪些判据变好、变差」。快照按模块路径分开（`src/auth` 与
+`src/orders` 各存各的），第一次跑没有快照可比（会明说「没有可比的上次」，
+不报错）。
+
+> 快照是**写进你仓库**的一个文件（`.attest/`）—— 建议加进 `.gitignore`。
+> 不想要快照就去掉 `--snapshot --compare`。
 
 ## 为什么这三个开关值得开
 

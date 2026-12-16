@@ -36,6 +36,76 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+#: 快照的**默认位置**（相对仓库根）。
+#:
+#: 为什么是仓库里而不是 home：快照要**看得见** —— 用户得能打开它看、能 diff 它、
+#: 能把它提进 PR 当证据。放 home 里就变成了一个谁也找不到的黑盒。
+#:
+#: 代价：它会在用户的仓库里多出一个文件 ⇒ 文档里说清「建议加进 .gitignore」。
+SNAPSHOT_DIRNAME = ".attest"
+
+#: `--snapshot` / `--compare` **不带文件名**时的占位值。
+#:
+#: 为什么要这个占位值：让「用默认位置」变成**一句话**（`--snapshot` 而不是
+#: `--snapshot .attest/last.json`）—— 命令行输入越少，日常越用得起来。
+#: 用 `nargs="?"` 的 `const` 机制：flag 出现但没带值 ⇒ 落在这个标记上。
+DEFAULT_SNAPSHOT_MARK = "@default"
+
+
+def snapshot_relpath(module: str) -> Path:
+    """模块路径 ⇒ 默认快照的**相对路径**。
+
+    **按模块分开**，不是所有模块共用一个文件：同一个仓库里 `src/auth` 与
+    `src/orders` 的判据状态完全不同，共用一个文件会互相覆盖 ——
+    你在 `src/orders` 跑一次，就把 `src/auth` 的快照冲掉了，下次对比
+    拿的是**别的模块**的状态。
+
+    · `src`      ⇒ `.attest/src.json`
+    · `src/auth` ⇒ `.attest/src/auth.json`
+    · `.`（仓库根）⇒ `.attest/root.json`
+    """
+    mod = (module or "").strip().strip("/")
+    if not mod or mod == ".":
+        return Path(SNAPSHOT_DIRNAME) / "root.json"
+    parts = [p for p in mod.replace("\\", "/").split("/") if p and p != "."]
+    if not parts:
+        return Path(SNAPSHOT_DIRNAME) / "root.json"
+    return Path(SNAPSHOT_DIRNAME) / Path(*parts).with_suffix(".json")
+
+
+def default_snapshot_path(repo_root: Path, module: str = "") -> Path:
+    """默认快照路径 = `<仓库根>/.attest/<模块>.json`。"""
+    return Path(repo_root) / snapshot_relpath(module)
+
+
+def resolve_snapshot_path(spec: str | None, repo_root: Path,
+                          module: str = "") -> Path | None:
+    """把 `--snapshot` / `--compare` 的值解析成实际路径。
+
+    · `None` ⇒ 没用这个开关 ⇒ 返回 `None`（不改仓库）
+    · `DEFAULT_SNAPSHOT_MARK` ⇒ 默认位置（**按模块分开**）
+    · 其它 ⇒ 当作路径（相对路径按**当前目录**解，不是仓库根 ——
+      与命令行里给的路径语义一致）
+    """
+    if spec is None:
+        return None
+    if spec == DEFAULT_SNAPSHOT_MARK:
+        return default_snapshot_path(repo_root, module)
+    return Path(spec)
+
+
+def save_snapshot(path: str | Path, payload: dict) -> Path:
+    """把这次的 JSON 报告写成快照文件 ⇒ 返回写到的路径。
+
+    **只在用户显式要求时调用**（`readiness.py --snapshot <文件>`）——
+    默认路径上 attest 仍然不改用户的仓库。
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                 encoding="utf-8")
+    return p
+
 #: 无信号（没测到）
 NO_SIGNAL = {"skipped", "untested"}
 
@@ -119,14 +189,33 @@ def snapshot_from_dicts(module: str, checks: list[dict]) -> Snapshot:
     return snap
 
 
-def load_snapshot(path: str | Path) -> Snapshot:
+class SnapshotMissing(ValueError):
+    """快照文件**不存在**（与「内容不对」分开）。
+
+    为什么要分开：**第一次用**默认位置时必然没有快照 —— 那是正常情况，
+    不是错误（自动化流程里第一次跑就报错会把整个流程打断）。
+    但**显式指定**的路径不存在 ⇒ 那是打错了 ⇒ 该报错。
+
+    所以调用方看的是「是不是默认位置」，而不是「文件在不在」。
+    """
+
+
+def load_snapshot(path: str | Path, *, missing_ok: bool = False
+                  ) -> Snapshot:
     """从一份 `--json` 输出读出快照。
 
     读不了 / 不是 attest 的输出 ⇒ 抛 `ValueError`（带一句人话）。
+    文件**不存在** ⇒ 抛 `SnapshotMissing`（`missing_ok=True` 时返回 None）。
     """
     p = Path(path)
     try:
         raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError as e:
+        if missing_ok:
+            return None       # type: ignore[return-value]
+        raise SnapshotMissing(
+            f"快照文件不存在：{p} —— 先跑一次带 --snapshot 的，"
+            f"或者检查路径写错了没有") from e
     except OSError as e:
         raise ValueError(f"读不了快照文件：{p}（{e}）") from e
     try:

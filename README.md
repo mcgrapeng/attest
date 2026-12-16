@@ -472,6 +472,10 @@ into a temporary directory first, and `--fault-lane` copies its injection patch 
 a temporary directory and deletes it when the lane finishes — none of the three
 writes into your repository.
 
+One more, and only when you ask for it: `--snapshot` writes a snapshot of this
+run to `.attest/<module>.json` so the next run can compare against it. Nothing
+is written unless that flag is passed.
+
 </details>
 
 <details>

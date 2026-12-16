@@ -420,6 +420,9 @@ job 失败（`strict: false`）；`strict: true` 才会。`--self-check` 模式�
 `--self-check` 与 `--mutation-check` 会先把你的代码复制到临时目录再跑，`--fault-lane`
 也只把注入补丁拷进临时目录、跑完即删 —— 三者都不往你的仓库里写。
 
+还有一处，但**只有你要求时才写**：`--snapshot` 会把这次的机器可读结果存成
+`.attest/<模块路径>.json`，好让下次跑能跟它比。不带这个开关，什么都不写。
+
 </details>
 
 <details>

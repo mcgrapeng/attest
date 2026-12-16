@@ -163,8 +163,8 @@ def main() -> int:
     try:
         compare.load_snapshot(tmp / "missing.json")
         expect(False, "文件不存在应当报错")
-    except ValueError as e:
-        expect("读不了" in str(e), f"错误信息说清了「读不了」（实际 {e}）")
+    except compare.SnapshotMissing as e:
+        expect("不存在" in str(e), f"错误信息说清了「不存在」（实际 {e}）")
     wrong = tmp / "wrong.json"
     wrong.write_text(json.dumps({"foo": 1}), encoding="utf-8")
     try:
@@ -181,6 +181,39 @@ def main() -> int:
     expect("unchanged" in d, "有 unchanged")
     expect(json.loads(json.dumps(d, ensure_ascii=False)) == d,
            "能原样 JSON 序列化")
+
+    print("\n快照自动化的路径解析")
+    # 默认位置**按模块分开** —— 同一仓库里 src/auth 与 src/orders 的判据状态
+    # 完全不同，共用一个文件会互相覆盖（你在 orders 跑一次就把 auth 的冲了）。
+    expect(compare.snapshot_relpath("src/auth") == Path(".attest/src/auth.json"),
+           f"src/auth ⇒ .attest/src/auth.json（实际 {compare.snapshot_relpath('src/auth')}）")
+    expect(compare.snapshot_relpath("src/orders") == Path(".attest/src/orders.json"),
+           f"src/orders ⇒ .attest/src/orders.json（实际 {compare.snapshot_relpath('src/orders')}）")
+    expect(compare.snapshot_relpath("src/auth") != compare.snapshot_relpath("src/orders"),
+           "两个模块的快照路径不同")
+    expect(compare.snapshot_relpath(".") == Path(".attest/root.json"),
+           f"仓库根 ⇒ .attest/root.json（实际 {compare.snapshot_relpath('.')}）")
+
+    # resolve：None ⇒ 不用这个开关（不改仓库）；占位值 ⇒ 默认位置；其它 ⇒ 当路径
+    expect(compare.resolve_snapshot_path(None, Path("/repo"), "src") is None,
+           "没给开关 ⇒ None（不改仓库）")
+    expect(compare.resolve_snapshot_path(compare.DEFAULT_SNAPSHOT_MARK,
+                                         Path("/repo"), "src/auth")
+           == Path("/repo/.attest/src/auth.json"),
+           "占位值 ⇒ 默认位置（按模块分）")
+    expect(compare.resolve_snapshot_path("my.json", Path("/repo"), "src")
+           == Path("my.json"),
+           "显式路径 ⇒ 当作路径")
+
+    print("\n快照文件不存在：与「内容不对」分开")
+    missing = tmp / "missing.json"
+    try:
+        compare.load_snapshot(missing)
+        expect(False, "文件不存在应当报错")
+    except compare.SnapshotMissing as e:
+        expect("不存在" in str(e), f"说的是「不存在」（实际 {e}）")
+    expect(compare.load_snapshot(missing, missing_ok=True) is None,
+           "missing_ok=True ⇒ 返回 None（首次使用不算错）")
 
     print("\n端到端：readiness.py --compare")
     repo = mkdtemp() / "repo"
@@ -225,8 +258,82 @@ def main() -> int:
     # 快照文件不对 ⇒ 退出码 2 并说清为什么
     r4 = run("--compare", str(tmp / "nope.json"))
     expect(r4.returncode == 2, f"快照读不了 ⇒ 退出码 2（实际 {r4.returncode}）")
-    expect("读不了" in (r4.stdout + r4.stderr),
-           "错误信息说清了「读不了快照」")
+    # 显式指定的路径不存在 ⇒ 文案说「不存在」（与「内容不对」分开）
+    expect("不存在" in (r4.stdout + r4.stderr),
+           "错误信息说清了「快照文件不存在」")
+
+    print("\n端到端：--snapshot 自动存快照（默认位置，按模块分）")
+    repo2 = mkdtemp() / "repo2"
+    (repo2 / "src" / "auth").mkdir(parents=True)
+    (repo2 / "src" / "orders").mkdir(parents=True)
+    (repo2 / "package.json").write_text(
+        '{"name":"r","scripts":{"test":"node --test"}}\n', encoding="utf-8")
+    for mod in ("auth", "orders"):
+        (repo2 / "src" / mod / "a.ts").write_text(
+            "export const a = 1;\n", encoding="utf-8")
+        (repo2 / "src" / mod / "a.test.ts").write_text(
+            'import { test } from "node:test";\n'
+            'import assert from "node:assert";\n'
+            'import { a } from "./a.ts";\n'
+            'test("x", () => { assert.equal(a, 1); });\n', encoding="utf-8")
+
+    def run2(module: str, *extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(HERE / "readiness.py"), module,
+             "--repo", str(repo2), *extra],
+            capture_output=True, text=True, encoding="utf-8", timeout=300)
+
+    # 不带 --snapshot ⇒ 不写盘（「不改你的仓库」这条承诺）
+    before_tree = {str(p) for p in repo2.rglob("*")}
+    run2("src/auth")
+    after_tree = {str(p) for p in repo2.rglob("*")}
+    expect(before_tree == after_tree,
+           f"不带 --snapshot 跑完，仓库里没多出文件（多出来的："
+           f"{sorted(after_tree - before_tree)}）")
+
+    # 带 --snapshot ⇒ 写到默认位置
+    r5 = run2("src/auth", "--snapshot")
+    expect(r5.returncode == 0, f"带 --snapshot 跑成功（退出码 {r5.returncode}）")
+    expect((repo2 / ".attest" / "src" / "auth.json").is_file(),
+           "快照写到了默认位置 .attest/src/auth.json")
+
+    # 两个模块各存各的
+    run2("src/orders", "--snapshot")
+    expect((repo2 / ".attest" / "src" / "orders.json").is_file(),
+           "另一个模块的快照在 .attest/src/orders.json")
+
+    print("\n端到端：首次 --snapshot --compare 不报错（自动化不能被第一次跑打断）")
+    repo3 = mkdtemp() / "repo3"
+    (repo3 / "src").mkdir(parents=True)
+    (repo3 / "package.json").write_text(
+        '{"name":"r","scripts":{"test":"node --test"}}\n', encoding="utf-8")
+    (repo3 / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (repo3 / "src" / "a.test.ts").write_text(
+        'import { test } from "node:test";\n'
+        'import assert from "node:assert";\n'
+        'import { a } from "./a.ts";\n'
+        'test("x", () => { assert.equal(a, 1); });\n', encoding="utf-8")
+
+    def run3(*extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(HERE / "readiness.py"), "src",
+             "--repo", str(repo3), *extra],
+            capture_output=True, text=True, encoding="utf-8", timeout=300)
+
+    r6 = run3("--snapshot", "--compare")
+    expect(r6.returncode == 0,
+           f"第一次跑 --snapshot --compare 不报错（退出码 {r6.returncode}）")
+    expect("第一次" in r6.stdout,
+           f"明说了「这是第一次」（输出尾部：{r6.stdout[-200:]!r}）")
+    expect((repo3 / ".attest" / "src.json").is_file(),
+           "第一次跑的快照也存下来了")
+
+    # 第二次 ⇒ 有对比了
+    r7 = run3("--snapshot", "--compare")
+    expect(r7.returncode == 0, f"第二次跑成功（退出码 {r7.returncode}）")
+    expect("与上次对比" in r7.stdout, "第二次跑有对比这一节")
+    expect("没有任何判据的状态变了" in r7.stdout,
+           "同一状态 ⇒ 报告「没有任何判据的状态变了」")
 
     print()
     for p in TMPDIRS:

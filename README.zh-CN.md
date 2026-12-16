@@ -1,24 +1,28 @@
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark-dark.png">
-    <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="56">
-  </picture>
-  <p><strong>把「这个模块能不能交付？」从一个覆盖率百分比，变成一份可机读、可核对、可审计的证据清单。</strong></p>
-  <p>它从不输出裁决，只输出证据 —— 并点名那八项它拒绝判定的事。</p>
-  <p><sub>25 条判据 · 四档证据 · 9 个斜杠命令 · 八项拒绝判定</sub></p>
-</div>
 
-<div align="center">
+<img src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/banner.svg" alt="attest —— 把一个覆盖率百分比变成一份可审计的证据清单。" width="100%" />
 
-[![CI](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg)](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml) [![Tag](https://img.shields.io/github/v/tag/mcgrapeng/attest?style=for-the-badge&color=0F766E&label=tag)](https://github.com/mcgrapeng/attest/tags) [![Python](https://img.shields.io/badge/python-3.11%2B-0F766E?style=for-the-badge)](https://www.python.org/) [![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=for-the-badge)](LICENSE)
+<p>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=2DD4BF" alt="快速开始" /></a>
+  <a href="https://github.com/mcgrapeng/attest/issues"><img src="https://img.shields.io/badge/Issues-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=151A22" alt="Issues" /></a>
+  <a href="https://skills.sh/b/mcgrapeng/attest"><img src="https://img.shields.io/badge/skills.sh-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=151A22" alt="skills.sh" /></a>
+  <a href="./README.md"><img src="https://img.shields.io/badge/English-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=151A22" alt="English" /></a>
+</p>
 
-<sub>也在 [skills.sh](https://skills.sh/b/mcgrapeng/attest) 上</sub>
+<p>
+  <img src="https://img.shields.io/badge/license-MIT-0B0E13?style=flat-square&labelColor=0B0E13" alt="MIT" />
+  <img src="https://img.shields.io/badge/python-3.11%2B-326CE5?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/dependencies-none-326CE5?style=flat-square" alt="零第三方依赖" />
+  <img src="https://img.shields.io/badge/tests-59%2F59-4ACF7B?style=flat-square" alt="59 / 59 回归套件" />
+</p>
 
-<sub><a href="README.md">English</a> · <b>中文</b> —— 两种语言是同一页：章节、顺序、数字完全一致。</sub>
+[English](./README.md) · **简体中文**
 
 </div>
 
 ---
+
+<sub>25 条判据 · 四档证据 · 9 个斜杠命令 · 八项拒绝判定</sub>
 
 覆盖率徽章告诉你**代码跑过了**。
 CI 变绿告诉你**套件通过了**。
@@ -37,7 +41,7 @@ CI 变绿告诉你**套件通过了**。
 
 <div align="center">
   <img alt="attest 总览：25 条判据分成 1 项实测通过、6 条静态信号、18 项无信号，旁边是它拒绝判定的八项，下面是一次真实运行的结论行"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/hero-overview.svg"
        width="100%">
 </div>
 
@@ -47,7 +51,7 @@ CI 变绿告诉你**套件通过了**。
 
 <div align="center">
   <img alt="attest 报告的四档证据：已实测、静态信号、未实测、本工具不判定"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/evidence-kinds.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/evidence-kinds.svg"
        width="100%">
 </div>
 
@@ -58,7 +62,7 @@ CI 变绿告诉你**套件通过了**。
 
 <div align="center">
   <img alt="attest 的双向对账：计划里的判定点列 ⇄ 代码里推导出的判定点，高危判定点 ⇄ 认领它的不变式，不变式 ⇄ 认领它的判定点 —— 每一头都标着是人写还是机器推"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/reconcile-2way.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/reconcile-2way.svg"
        width="100%">
 </div>
 
@@ -179,7 +183,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.40
+      - uses: mcgrapeng/attest@v0.1.41
         with:
           module: src/auth
 ```
@@ -266,7 +270,7 @@ linter；linter 做得更好的那部分（代码味道、风格、依赖策略�
 
 <div align="center">
   <img alt="attest 的真实输出：对 attest 自己 fixture 跑的一次就绪度检查。报告分四段 —— 已实测、静态信号、未实测、本工具不判定 —— 最后一行结论把 18 项说成「无信号」，而不是「通过」。工具打印的是中文，references/criteria.md 给出中英对照。"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/hero-animated.svg"
        width="100%">
 </div>
 
@@ -366,7 +370,7 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 
 ## 状态
 
-**在维护中，已发 `v0.1.40`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
+**在维护中，已发 `v0.1.41`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
 仓库里的每个数字都来自一条你能重跑的命令：**59 / 59** 回归套件、**13 / 13** 黄金 fixture、
@@ -458,11 +462,32 @@ job 失败（`strict: false`）；`strict: true` 才会。`--self-check` 模式�
 
 ## License
 
-MIT.
+MIT。
+
+## 星标增长
+
+<div align="center">
+
+<a href="https://star-history.com/#mcgrapeng/attest&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=mcgrapeng/attest&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=mcgrapeng/attest&type=Date" />
+    <img alt="mcgrapeng/attest 的星标增长" src="https://api.star-history.com/svg?repos=mcgrapeng/attest&type=Date" width="100%" />
+  </picture>
+</a>
+
+</div>
 
 ---
 
 <div align="center">
-<sub>换一种语言读这一页：<a href="README.md">English</a> ·
-两页是同一页：章节、顺序、数字完全一致。</sub>
+
+[MIT License](./LICENSE) © attest contributors
+
+<br/>
+
+[Issues](https://github.com/mcgrapeng/attest/issues) ·
+[Releases](https://github.com/mcgrapeng/attest/releases) ·
+[English](./README.md)
+
 </div>

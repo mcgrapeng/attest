@@ -1,24 +1,34 @@
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark-dark.png">
-    <img alt="attest" src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/attest-wordmark.png" height="56">
-  </picture>
-  <p><strong>Turns "is this module ready to ship?" from a coverage percentage into an auditable evidence list.</strong></p>
-  <p>It never prints a verdict. It prints evidence — and it names the eight things it refuses to judge.</p>
-  <p><sub>25 criteria · 4 kinds of evidence · 9 slash commands · 8 things it refuses to judge</sub></p>
-</div>
 
-<div align="center">
+<img src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/banner.svg" alt="attest — turns a coverage percentage into an auditable evidence list." width="100%" />
 
-[![CI](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg)](https://github.com/mcgrapeng/attest/actions/workflows/ci.yml) [![Tag](https://img.shields.io/github/v/tag/mcgrapeng/attest?style=for-the-badge&color=0F766E&label=tag)](https://github.com/mcgrapeng/attest/tags) [![Python](https://img.shields.io/badge/python-3.11%2B-0F766E?style=for-the-badge)](https://www.python.org/) [![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=for-the-badge)](LICENSE)
+<p>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Quick_start-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=2DD4BF" alt="Quick start" /></a>
+  <a href="https://github.com/mcgrapeng/attest/issues"><img src="https://img.shields.io/badge/Issues-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=151A22" alt="Issues" /></a>
+  <a href="https://skills.sh/b/mcgrapeng/attest"><img src="https://img.shields.io/badge/skills.sh-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=151A22" alt="skills.sh" /></a>
+  <a href="./README.zh-CN.md"><img src="https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-0B0E13?style=for-the-badge&logoColor=white&labelColor=0B0E13&color=151A22" alt="Simplified Chinese" /></a>
+</p>
 
-<sub>Also on [skills.sh](https://skills.sh/b/mcgrapeng/attest)</sub>
+<p>
+  <img src="https://img.shields.io/badge/license-MIT-0B0E13?style=flat-square&labelColor=0B0E13" alt="MIT" />
+  <img src="https://img.shields.io/badge/python-3.11%2B-326CE5?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/dependencies-none-326CE5?style=flat-square" alt="Zero third-party dependencies" />
+  <img src="https://img.shields.io/badge/tests-59%2F59-4ACF7B?style=flat-square" alt="59 / 59 regression suites" />
+  <img src="https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  <img src="https://img.shields.io/github/v/tag/mcgrapeng/attest?label=tag&color=0F766E" alt="Latest tag" />
+</p>
 
-<sub><b>English</b> · <a href="README.zh-CN.md">中文</a> — two languages, one page: same sections, same order, same numbers.</sub>
+**English** · [Simplified Chinese](./README.zh-CN.md)
 
 </div>
 
 ---
+
+<sub>25 criteria · 4 kinds of evidence · 9 slash commands · 8 things it refuses to judge</sub>
+
+A coverage badge tells you **the code ran**.
+A green CI tells you **the suite passed**.
+Neither tells you **whether anyone would have noticed the bug**.
 
 A coverage badge tells you **the code ran**.
 A green CI tells you **the suite passed**.
@@ -39,7 +49,7 @@ script.
 
 <div align="center">
   <img alt="attest overview: the 25 criteria split into one measured pass, six static signals and eighteen with no signal, next to the eight things attest refuses to judge, above the verdict line of a real run"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-overview.en.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/hero-overview.en.svg"
        width="100%">
 </div>
 
@@ -50,7 +60,7 @@ statement that it could not be measured.</sub>
 
 <div align="center">
   <img alt="The four kinds of evidence attest reports: measured, static signal, not measured, not judged"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/evidence-kinds.en.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/evidence-kinds.en.svg"
        width="100%">
 </div>
 
@@ -63,7 +73,7 @@ against the invariants:
 
 <div align="center">
   <img alt="attest's two-way reconciliation: the plan's decision-point list against the decision points derived from the code, high-risk decision points against the invariants that claim them, and invariants against the decision points that claim them — each side marked human-written or machine-derived"
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/reconcile-2way.en.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/reconcile-2way.en.svg"
        width="100%">
 </div>
 
@@ -113,7 +123,7 @@ decision stays with whoever owns it. The name avoids *verify*, *certify* and
 
 **Built for daily use**
 
-- **Eight slash commands** — `/attest-check`, `/attest-readiness`, `/attest-full`, `/attest-new`, `/attest-plan`, `/attest-scaffold`, `/attest-drift`, `/attest-verify`. [Quick start](#slash-commands).
+- **Nine slash commands** — `/attest-check`, `/attest-readiness`, `/attest-full`, `/attest-compare`, `/attest-new`, `/attest-plan`, `/attest-scaffold`, `/attest-drift`, `/attest-verify`. [Quick start](#slash-commands).
 - **One second for the default run.** The expensive switches cost about one second more, not a coffee break.
 - **Zero third-party dependencies** — Python 3.11+ and nothing else. It drives your toolchain instead of installing one.
 - **No telemetry, no account, no service.** It runs on your machine.
@@ -194,7 +204,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.40
+      - uses: mcgrapeng/attest@v0.1.41
         with:
           module: src/auth
 ```
@@ -296,7 +306,7 @@ the same run in English:
 
 <div align="center">
   <img alt="attest's actual output: one run of the readiness checker against attest's own fixture. The report has four sections — measured, static signal, not measured, not judged — and ends in a verdict line that counts 18 items with no signal instead of calling them passes. The tool prints in Chinese; references/criteria.md maps every name to English."
-       src="https://raw.githubusercontent.com/mcgrapeng/attest/main/skills/attest/assets/hero-animated.svg"
+       src="https://raw.githubusercontent.com/mcgrapeng/attest/master/skills/attest/assets/hero-animated.svg"
        width="100%"></div>
 
 | Part of the report | What it says |
@@ -409,7 +419,7 @@ than buried in a document:
 
 ## Status
 
-**Actively developed. Released as `v0.1.40`.** The criteria and the skill
+**Actively developed. Released as `v0.1.41`.** The criteria and the skill
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
@@ -509,8 +519,41 @@ It is released, versioned, and the changes to it are published:
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Any-size contribution is welcome — bugs, docs, code, plan fixtures.
+
+[`CONTRIBUTING.md`](./CONTRIBUTING.md) is the full guide: setup, the checks CI
+runs, and the rules the code depends on (evidence over verdicts, read-only by
+default, thresholds belong to your repository). For anything security related,
+see [`SECURITY.md`](./SECURITY.md) instead of an issue.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Star history
+
+<div align="center">
+
+<a href="https://star-history.com/#mcgrapeng/attest&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=mcgrapeng/attest&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=mcgrapeng/attest&type=Date" />
+    <img alt="Star history for mcgrapeng/attest" src="https://api.star-history.com/svg?repos=mcgrapeng/attest&type=Date" width="100%" />
+  </picture>
+</a>
+
+</div>
+
+---
+
+<div align="center">
+
+[MIT License](./LICENSE) © attest contributors
+
+<br/>
+
+[Issues](https://github.com/mcgrapeng/attest/issues) ·
+[Releases](https://github.com/mcgrapeng/attest/releases) ·
+[Simplified Chinese](./README.zh-CN.md)
+
+</div>

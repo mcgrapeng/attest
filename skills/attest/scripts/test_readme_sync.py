@@ -515,8 +515,31 @@ def main() -> int:
     print("\nREADME 用到的资源文件都存在")
     for asset in ("skills/attest/assets/hero.png",
                   "skills/attest/assets/attest-wordmark.png",
-                  "skills/attest/assets/attest-wordmark-dark.png"):
+                  "skills/attest/assets/attest-wordmark-dark.png",
+                  "skills/attest/assets/banner.svg"):
         expect((ROOT / asset).is_file(), f"{asset} 存在")
+
+    print("\n首屏横幅与实跑一致（数字不许手抄）")
+    # banner 上写着「1 measured / 6 static / 18 not measured」和结论行 ——
+    # 那是**一次真实运行**的计数。判据集合变了而图没重画，图就在说谎。
+    # 图上的文字是路径（转路径才能保证到处渲染一致）⇒ 机器读不到；
+    # 生成脚本另写一行 <desc> 作为同一份数字的可读副本，守卫拿它比对。
+    banner = (ROOT / "skills/attest/assets/banner.svg").read_text(encoding="utf-8")
+    desc = re.search(r"<desc>([^<]*)</desc>", banner)
+    expect(desc is not None, "横幅有 <desc> 元数据")
+    if desc:
+        shown = dict(re.findall(r"(\w+)=(\d+)", desc.group(1)))
+        for key, label in (("measured_pass", "实测通过"),
+                           ("static_signals", "静态信号"),
+                           ("no_signal", "无信号"),
+                           ("blocking", "阻塞项")):
+            expect(shown.get(key) == str(concl[key]),
+                   f"横幅上的{label}数 == 实跑 {concl[key]}"
+                   f"（图上 {shown.get(key)}）")
+    # 两份 README 都得用这张图（换了图而 README 还指着旧图 = 首屏对不上）
+    for label, text in (("英文", en), ("中文", zh)):
+        expect("skills/attest/assets/banner.svg" in text,
+               f"{label} README 用的是首屏横幅")
 
     print("\nREADME 引用的路径都存在")
     for label, text in (("英文", en), ("中文", zh)):

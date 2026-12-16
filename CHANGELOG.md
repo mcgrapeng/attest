@@ -5,6 +5,47 @@
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-16
+
+**仓库只留 `master` 与 `dev` 两个分支，`master` 是默认分支；首屏换成横幅，两份 README 按 Spotlight 的风格重排。**
+
+### 分支治理：master 是唯一的默认分支
+
+之前 `main`、`master`、`dev` 三个分支指向同一个 commit，只是一个被 GitHub
+选成了默认分支 —— 读者克隆下来落在哪个分支，取决于谁当初 push 的那一下。现在：
+
+- **默认分支是 `master`**（GitHub 仓库设置已切）。`main` 已删除。
+- **`dev` 保留**，作为开发分支，与 `master` 同起点。
+- 其余 8 个 `feat/*` 与 `release/*` 分支已删除 —— 它们的内容全部已在 `master` 上
+  （逐个比对过 commit 与树内容），留着只会让人以为还有别的真相源。
+- **所有 tag 都基于 `master` 打**。现有 v0.1.38 / v0.1.39 / v0.1.40 的 commit
+  都在 `master` 的历史里，与新策略一致，无需重打。
+- README 里 8 处图片引用与 2 个 CI workflow 的触发分支同步改成 `master`。
+
+### 首屏换成横幅
+
+之前首屏是「字标 PNG + 一行说明」。现在是一张 1280×360 的横幅（`assets/banner.svg`），
+左边是品牌与主张，右边是一份**审计报告的表头**：四档证据各自的计数，以及一行结论。
+
+图上的数字**不是手抄的** —— `tools/render_banner.py` 跑一次 readiness，从结论行解析
+四档计数；解析不出来就不做图。文字转成路径（GitHub 净化仓库托管的 SVG，不加载外部
+字体，`font-family` 栈会静默回退）。同一份数字另写一行 `<desc>` 作为机器可读的副本，
+守卫 `test_readme_sync.py` 拿它跟实跑比对 —— 数字仍然只有一个来源。
+
+### 两份 README 按 Spotlight 的风格重排
+
+参照 [Spotlight](https://github.com/mcgrapeng/Spotlight) 的 README 写法：
+
+- 顶部换成「横幅 → 徽章行 → 语言切换」的三段式，徽章改成 Spotlight 的
+  `for-the-badge` / `flat-square` 风格，CI 与版本徽章补回。
+- 结尾补上星标增长图与居中页脚（MIT 协议 · Issues · Releases · 简体中文）。
+- FAQ 沿用 `<details>` 折叠写法；中英两份的章节数、顺序、层级继续严格对齐。
+
+### 顺带修掉一处真实漂移
+
+英文 README 的 Features 一节写「Eight slash commands」，而下面的表里有 9 行
+（`/attest-compare` 是 v0.1.40 加的，漏改了正文）—— 改成 Nine。
+
 ## [0.1.40] - 2026-12-16
 
 **从「体检报告」变成「趋势仪」：8 个斜杠命令 + `--compare` + `--snapshot`。**

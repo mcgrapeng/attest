@@ -21,7 +21,7 @@ metadata:
 - **Python 3.11+，无第三方依赖**（脚本只跑目标仓库自己的工具链：node、pytest…）。
 - **目标仓库的依赖要装好**：attest 跑那个仓库的 test 命令，依赖没装 ⇒ 报「未实测」。
 - **跨存储的模块**：要能连上 PG 与派生存储（向量库/对象存储），否则对账判「未实测」。
-- 脚本在 `$SKILL_DIR/scripts/`（装在 `~/.agents/skills/attest` 时就是那个路径）。
+- 脚本在 `$SKILL_DIR/scripts/`（`$SKILL_DIR` 就是本 skill 所在目录，如 `~/.agents/skills/attest`）。
 
 ## 一条命令：交付就绪度判定
 
@@ -31,7 +31,7 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
   [--mutation-check] [--repeat <遍数>] [--fault-lane] [--json]
 ```
 
-`$SKILL_DIR` = 本 skill 所在目录（装在 `~/.agents/skills/attest` 时就是那个路径）。
+`$SKILL_DIR` = 本 skill 所在目录（SKILL.md 的父目录；写命令时用它的绝对路径）。
 
 回答的是：**这个模块的交付前提里，哪些已被实测证明、哪些还没被证明、哪些本工具判不了。**
 它不是「能不能交付给客户」的裁决 —— 需求理解、产品行为、性能、安全、可用性、运维就绪

@@ -30,7 +30,6 @@ TMPDIRS: list[str] = []
 sys.path.insert(0, str(HERE))
 import dep_links  # noqa: E402
 import mutation_check  # noqa: E402
-import selfcheck  # noqa: E402
 
 
 def expect(cond: bool, label: str) -> None:
@@ -111,15 +110,6 @@ def main() -> int:
         expect(before == after,
                f"仓库外的文件内容没变（before={before!r} after={after!r}）")
         expect(res is not None, "变异检查跑完了")
-    else:
-        print("  skip  本机不支持软链")
-
-    print("\nselfcheck 的副本同样解引用（它的 copytree 默认就是解引用）")
-    if has_link:
-        dst2 = root / "copy2"
-        selfcheck._copy_subset(repo, dst2, "src")
-        copied2 = dst2 / "src" / "evil.ts"
-        expect(not copied2.is_symlink(), "selfcheck 副本里也不是软链")
     else:
         print("  skip  本机不支持软链")
 

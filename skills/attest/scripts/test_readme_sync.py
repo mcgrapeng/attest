@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -61,13 +62,17 @@ def faq_answer(text: str, needle: str) -> str:
     · `**…needle…**\n答案`（紧凑写法）
     · `<summary>…needle…</summary>\n\n答案`（折叠写法 —— README 用这个，
       问题在 summary 里，答案在 details 正文里）
+
+    **答案可以有多段**（写到边界那一条 FAQ 有三段：读什么、有哪些例外、
+    唯一显式写盘的地方）⇒ 取到 `</details>` 为止，不是第一段就停。
     """
     m = re.search(r"\*\*[^*\n]*" + re.escape(needle) + r"[^*\n]*\*\*\n(.+?)(?=\n\n|\n# )",
                   text, re.S)
     if m:
         return m.group(1).strip()
+    # 折叠写法：答案一直取到 `</details>`（答案可以有多段）
     m = re.search(r"<summary>[^\n]*" + re.escape(needle) + r"[^\n]*</summary>"
-                  r"\s*\n(.+?)(?=\n</details>|\n\n|\n# )", text, re.S)
+                  r"\s*\n(.+?)(?=\n</details>)", text, re.S)
     if m:
         return m.group(1).strip()
     return ""
@@ -459,18 +464,20 @@ def main() -> int:
     after_tree = {str(p) for p in fixture_dir.rglob("*")}
     expect(after_tree <= before_tree,
            f"attest 不往目标仓库写文件（多出来的：{sorted(after_tree - before_tree)}）")
-    # 代码侧：带边界的写盘出口只有一个
+    # 代码侧：**零**写盘出口（2026-12-20 收缩后 req_plan.py 只剩 check，
+    # 而 check 是只读的）。有任何一个生产脚本带 --out-dir 写盘出口就红。
     writers = sorted(p.name for p in HERE.glob("*.py")
                      if not p.name.startswith("test_")
-                     and "--out-dir" in p.read_text(encoding="utf-8"))
-    expect(writers == ["req_plan.py"],
-           f"只有 req_plan.py 提供 --out-dir 写盘出口（实际 {writers}）")
-    # FAQ 那条回答要说清：写盘出口在哪儿、另外两个开关在副本上跑
+                     and ("--out-dir" in p.read_text(encoding="utf-8")
+                          or '"--out"' in p.read_text(encoding="utf-8")))
+    expect(not writers,
+           f"生产代码没有写盘出口（实际：{writers}）")
+    # FAQ 那条回答要说清：attest 全程只读，副本上的操作在临时目录里
     for label, text, needle, words in (
             ("英文", en, "write to my repository",
-             ("scaffold", "--out-dir", "--self-check", "--mutation-check", "temporary")),
+             ("--mutation-check", "temporary")),
             ("中文", zh, "往我的仓库里写",
-             ("scaffold", "--out-dir", "--self-check", "--mutation-check", "临时"))):
+             ("--mutation-check", "临时"))):
         ans = " ".join(faq_answer(text, needle).split())
         expect(bool(ans), f"{label} FAQ 回答了「会不会往我的仓库里写」")
         for w in words:
@@ -479,9 +486,8 @@ def main() -> int:
     print("\n写盘面声明与代码一致（从代码推导，不是手抄名单）")
     req_src = (SKILL_DIR / "scripts" / "req_plan.py").read_text(encoding="utf-8")
     writers, all_cmds = _writing_commands(req_src)
-    expect(set(writers) == {"new", "upgrade", "assign", "scaffold",
-                            "baseline", "reconcile"},
-           f"会写盘的命令是那六个（实际 {sorted(writers)}）")
+    expect(not writers,
+           f"req_plan.py 没有会写盘的子命令（实际 {sorted(writers)}）")
     # 文档里那句「会不会动你的仓库」必须把写盘命令**全点名** ——
     # 漏说（读者以为不写）与多说（读者以为会写）都是错的。
     for label, para in (
@@ -493,7 +499,7 @@ def main() -> int:
             ("中文 README", " ".join(faq_answer(zh, "往我的仓库里写").split()))):
         expect(bool(para), f"{label} 有「会不会写你的仓库」那句话")
         named = _named_commands(para, all_cmds)
-        expect(named == set(writers),
+        expect(not named,
                f"{label} 点名的写盘命令与代码一致（说的 {sorted(named)}，"
                f"代码 {sorted(writers)}）")
     # readiness.py 的「不改你的仓库」是**静态**成立的，不是「跑一次没发现」。
@@ -573,14 +579,21 @@ def main() -> int:
         expect(not missing, f"{label} README 引用的仓库内文件都存在（缺：{missing}）")
 
     print("\n安全扫描：allowlist 之外必须是 0")
-    scan = subprocess.run(["bash", str(ROOT / ".github" / "check-skillspector.sh")],
-                          capture_output=True, text=True, cwd=str(ROOT))
-    if scan.returncode == 2:
-        print("  跳过（本机没装 skillspector，扫描没跑）")
+    # **默认跳过**（2026-12-20）：这一遍扫描要 4–5 分钟，而 CI 里它已经是
+    # 独立的 `skillspector` job —— 在回归套件里再跑一遍是白烧 5 分钟，
+    # 还会把本地回归的预算吃光（并行跑时最先超时的就是它）。
+    # 本地要跑：`ATTEST_SCAN=1 python3 skills/attest/scripts/test_readme_sync.py`
+    if os.environ.get("ATTEST_SCAN", "") not in ("1", "true", "yes"):
+        print("  跳过（设 ATTEST_SCAN=1 才跑 —— CI 里由独立的 skillspector job 负责）")
     else:
-        outside = re.search(r"未放行\s*(\d+)\s*条", scan.stdout)
-        expect(outside is not None and outside.group(1) == "0",
-               f"allowlist 之外 0 条（实际 {outside.group(1) if outside else '读不出来'}）")
+        scan = subprocess.run(["bash", str(ROOT / ".github" / "check-skillspector.sh")],
+                              capture_output=True, text=True, cwd=str(ROOT))
+        if scan.returncode == 2:
+            print("  跳过（本机没装 skillspector，扫描没跑）")
+        else:
+            outside = re.search(r"未放行\s*(\d+)\s*条", scan.stdout)
+            expect(outside is not None and outside.group(1) == "0",
+                   f"allowlist 之外 0 条（实际 {outside.group(1) if outside else '读不出来'}）")
 
     print("\nGitHub Action 的入口路径与输入名不漂移")
     action = ROOT / "action.yml"
@@ -643,7 +656,7 @@ def main() -> int:
            and "NODE_" not in prefixes,
            "NODE_OPTIONS 进不了子进程（既不在放行清单，前缀也不放行）")
     # 白名单只有一处定义 —— 各写一份时口径漂过（mutation_check 还在放行 NPM_ 前缀）
-    for other in ("readiness.py", "selfcheck.py", "decision_points.py",
+    for other in ("readiness.py", "decision_points.py",
                   "mutation_check.py"):
         src = (HERE / other).read_text(encoding="utf-8")
         expect("ALLOW_PREFIX" not in src and "ALLOW_EXACT" not in src,

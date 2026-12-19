@@ -40,8 +40,9 @@ scrutinising:
   the child — in particular `AWS_*`, `GCP_*`, `AZURE_*`, `NPM_TOKEN`,
   `NODE_AUTH_TOKEN` and `NODE_OPTIONS`.
 - **The tool writing into the target repository** outside the paths it was
-  given. `req_plan.py scaffold` writes test files; every write must stay under
-  `--out-dir` after normalisation.
+  given. Since v2.0 the production code has **zero write outlets**: `req_plan.py`
+  is down to a read-only `check`, and every write that happens at runtime
+  (mutation copies, fault injection patches) lands in a temporary directory.
 - **The tool making a claim it did not measure.** Reporting a criterion as
   *measured* when it was inferred is a correctness bug in the same family as a
   false green — report it even though nothing was exploited.
@@ -133,17 +134,18 @@ scrutinising:
    the `PGPASSWORD` environment variable, never in a command-line argument.
 
 3. **Trusting a repo's `test` script means handing it your environment**. The
-   risk level of that layer equals the risk level of every script it runs. With
-   `--self-check-deps` the copy's `node_modules` / `.venv` are **symlinks to the
-   real ones**, so a test that writes inside a dependency directory still writes
-   to the real one.
+   risk level of that layer equals the risk level of every script it runs. The
+   mutation lane's copy has `node_modules` / `.venv` as **symlinks to the real
+   ones**, so a test that writes inside a dependency directory still writes to
+   the real one.
 
-`req_plan.py scaffold` writes test files into the repo. Two gates run before
-anything is written: a pinned path must still be under `--out-dir` after
-normalisation (a pin that escapes it is neither read nor written), and test
-case names are quote-escaped per language (the plan's markdown is not turned
-into executable code). When it cannot recognise the repo's test conventions it
-**refuses to generate** and reports red instead of guessing.
+**The generators are gone (v2.0).** `req_plan.py scaffold` used to write test
+files into the repo, and two gates ran before anything was written: a pinned
+path had to stay under `--out-dir` after normalisation, and test case names were
+quote-escaped per language. Both gates existed because that path had two real
+bugs in it — a path traversal and a code injection. Removing the generators
+removed the class of bug rather than patching it: the production code now has
+no write outlet at all.
 
 ## What scanners flag, and why
 
@@ -156,7 +158,7 @@ The three patterns a scanner will find, and what is actually behind them:
 | Flagged | What it really is |
 | --- | --- |
 | Subprocess execution | `subprocess.run([...])` with an **argument list**, never `shell=True`, never a string command. The argv comes from the target repo's own `package.json` / `Makefile` / `tox.ini` |
-| File writes | `req_plan.py scaffold` writes test files, and every write is confined to `--out-dir` after path normalisation. `--self-check` and `--mutation-check` write only into a temporary copy |
+| File writes | The production code has **zero write outlets**. Every runtime write lands in a temporary directory (`--mutation-check` copies the code, `--fault-lane` stages its injection patch there) and is deleted when the lane finishes |
 | Environment access | The child process gets an **allowlisted** environment only (see above). The whole-`os.environ` inheritance check is a CI gate, not a convention |
 
 `skills.sh` shows the aggregated verdict of several scanners for this skill,

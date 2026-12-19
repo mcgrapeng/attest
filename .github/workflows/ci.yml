@@ -92,7 +92,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.11'
-      - name: new | check | readiness --json
+      - name: check | readiness --json
         run: |
           set -euo pipefail
           TMP="$(mktemp -d)"
@@ -101,14 +101,10 @@ jobs:
           REPO="$(mktemp -d)"
           cp -R fixtures/ts-colocated/. "$REPO/"
 
-          echo "--- req_plan.py new"
-          python3 "$TMP/scripts/req_plan.py" new smoke-feature --repo "$REPO" \
-            --module src --out "$REPO/docs/smoke-test-plan.md"
-          test -f "$REPO/docs/smoke-test-plan.md"
-
-          echo "--- req_plan.py check（刚生成的空计划应当报红）"
-          if python3 "$TMP/scripts/req_plan.py" check "$REPO/docs/smoke-test-plan.md" --repo "$REPO"; then
-            echo "::error::刚生成的空计划 check 不该通过"
+          echo "--- req_plan.py check（缺不变式清单与覆盖矩阵 ⇒ 应当报红）"
+          printf '# 测试计划\n' > "$REPO/empty-plan.md"
+          if python3 "$TMP/scripts/req_plan.py" check "$REPO/empty-plan.md" --repo "$REPO"; then
+            echo "::error::缺两节的空计划 check 不该通过"
             exit 1
           fi
 
@@ -152,7 +148,7 @@ jobs:
         # 规则太粗，会把所有 {**os.environ} 都算进来。真正的收口在代码里，
         # 所以这里用一条精确的检查替它把关：生产脚本不得整份继承环境变量，
         # 子进程环境必须走白名单（readiness.py 的 child_env /
-        # selfcheck.py 的 _child_env）。这条不依赖位置 ⇒ 改代码不会误红。
+        # mutation_check.py 的 _child_env）。这条不依赖位置 ⇒ 改代码不会误红。
         run: python3 skills/attest/scripts/check_env_inheritance.py
       - name: 扫描发布物（allowlist 之外不得有 HIGH / CRITICAL）
         # 扫的是**发布物**（干净副本），不是工作树 —— 工作树里有 .git/、.claude/

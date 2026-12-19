@@ -94,19 +94,21 @@ def main() -> int:
     tmp = mkdtemp()
     report = tmp / "report.txt"
     report.write_text(attack, encoding="utf-8")
-    rendered = tmp / "out.md"
     import subprocess
-    p = subprocess.run([sys.executable, str(HERE / "fence.py"),
-                        str(report), "-o", str(rendered)],
+    # **只走 stdout**（2026-12-20）：fence.py 原来的 `-o` 写文件口被删了 ——
+    # 生产代码的写盘出口应当是零。GitHub Action 那边也是用 stdout 重定向。
+    p = subprocess.run([sys.executable, str(HERE / "fence.py"), str(report)],
                        capture_output=True, text=True)
     expect(p.returncode == 0, f"fence.py 跑成功（{p.stderr.strip()}）")
-    text = rendered.read_text(encoding="utf-8")
+    text = p.stdout
     rl = text.splitlines()
     expect(rl[0] == rl[-1] == "````", "首尾都是四个反引号")
     expect(text.count("````") == 2, "四个反引号只出现两次（首尾）")
     # 内容里那三个反引号仍在块内
     expect("```FENCE_INJECTED```" in "\n".join(rl[1:-1]),
            "攻击内容在块内")
+    expect("--out" not in (HERE / "fence.py").read_text(encoding="utf-8"),
+           "fence.py 没有写文件的口子")
 
     print()
     for p in TMPDIRS:

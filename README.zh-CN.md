@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/license-MIT-0B0E13?style=flat-square&labelColor=0B0E13" alt="MIT" />
   <img src="https://img.shields.io/badge/python-3.11%2B-326CE5?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/dependencies-none-326CE5?style=flat-square" alt="零第三方依赖" />
-  <img src="https://img.shields.io/badge/tests-59%2F59-4ACF7B?style=flat-square" alt="59 / 59 回归套件" />
+  <img src="https://img.shields.io/badge/tests-50%2F50-4ACF7B?style=flat-square" alt="46 / 46 回归套件" />
 </p>
 
 [English](./README.md) · **简体中文**
@@ -22,7 +22,7 @@
 
 ---
 
-<sub>25 条判据 · 四档证据 · 9 个斜杠命令 · 八项拒绝判定</sub>
+<sub>25 条判据 · 四档证据 · 2 个斜杠命令 · 八项拒绝判定</sub>
 
 覆盖率徽章告诉你**代码跑过了**。
 CI 变绿告诉你**套件通过了**。
@@ -102,11 +102,11 @@ CI 变绿告诉你**套件通过了**。
 - **钉要杀得死缺陷** —— 钉「存在」什么也证明不了；attest 在钉的位置改坏源码、跑那个用例。
 - **跨存储对账** —— 跑**你**的对账脚本，按租户类型判漂移。生产租户漂移阻塞，测试租户不阻塞。
 - **故障车道** —— 往你自己的聚合测试命令里一次注入一个声明过的故障点，与无注入基线比对。
-- **反向验证** —— 往副本里注入一个已知缺陷，检查判据会不会翻红。只输出绿色的工具，得先看它失败过。
+- **反向验证** —— 五个黄金 fixture 各注入一个已知缺陷，检查判据会不会翻红。只输出绿色的工具，得先看它失败过。
 
 **为日常而生**
 
-- **9 个斜杠命令** —— `/attest-check`、`/attest-readiness`、`/attest-full`、`/attest-new`、`/attest-plan`、`/attest-scaffold`、`/attest-drift`、`/attest-verify`。[快速开始](#斜杠命令)。
+- **2 个斜杠命令** —— `/attest-check`、`/attest-readiness`。[快速开始](#斜杠命令)。
 - **默认档 1 秒**。那些「很贵」的开关多花约 1 秒，不是一杯咖啡的工夫。
 - **零第三方依赖** —— Python 3.11+ 就够了。它驱动你的工具链，而不是自己装一套。
 - **没有遥测、没有账号、没有服务。** 它跑在你自己的机器上。
@@ -132,7 +132,7 @@ git clone https://github.com/mcgrapeng/attest.git && cd attest
 python3 install.py
 ```
 
-安装器把 skill 软链到 `~/.agents/skills/attest` 与各 agent 目录，并把 9 个斜杠命令
+安装器把 skill 软链到 `~/.agents/skills/attest` 与各 agent 目录，并把 2 个斜杠命令
 链到每个 agent 的命令目录。Python 3.11+ 就够了：工具**没有第三方依赖**，
 它驱动你仓库自己的工具链（node、pytest…），而不是自己装一套。
 
@@ -142,22 +142,14 @@ python3 install.py
 
 ## 斜杠命令
 
-`install.py` 把 9 个命令链到每个 agent 的命令目录 —— 同一批 9 个文件，4 个目的地。
+`install.py` 把 2 个命令链到每个 agent 的命令目录 —— 同一批 2 个文件，4 个目的地。
 
 | 命令 | 做什么 | 耗时 |
 | --- | --- | --- |
 | `/attest-check <计划>` | 核对计划里每一个钉 —— 文件在不在、用例在不在、维度答没答 | ~0.1 秒 |
 | `/attest-readiness <模块>` | 就绪度判定：25 条判据，每条给证据或给「为什么测不了」 | ~1 秒 |
-| `/attest-full <模块>` | 同上，但把可复现性、变异强度、故障车道都打开 | ~2.5 秒 |
-| `/attest-compare <模块>` | 与上次快照比：哪些变好、变差、新暴露、信号丢了 | ~1 秒 |
-| `/attest-new <需求名>` | 生成计划骨架：存储清单、已有 helper、测试车道、判定点 | ~1 秒 |
-| `/attest-plan <需求名>` | 计划的整条链：骨架 → 不变式 → 判定点 → 骨架生成 → 核对 | 分钟级 |
-| `/attest-scaffold <计划>` | 从计划生成测试骨架（断言留 TODO） | ~1 秒 |
-| `/attest-drift <计划>` | 跨存储对账：生成脚本，或跑你已有的那个 | 秒级 |
-| `/attest-verify <模块>` | 反向验证：注入一个已知缺陷，看判据会不会翻红 | 分钟级 |
 
-**日常循环就两个命令**：改完计划跑 `/attest-check`，推之前跑 `/attest-full` ——
-想知道上次改动到底有没有帮助时，跑 `/attest-compare`。
+**日常循环就两个命令**：改完计划跑 `/attest-check`，推之前跑 `/attest-readiness`。
 
 ```bash
 # ~2.5 秒，25 条判据，其中 12 条是实测
@@ -167,6 +159,16 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 
 **`--repeat 3` 与 `--mutation-check` 几乎是免费的** —— 多花 1 秒，换回十条每次运行
 都判「未实测」的判据。
+
+### 它只核对，不生成
+
+v2.0 起 attest **只有两条命令，没有任何生成器**。计划与测试由 agent 或你写 ——
+它读过需求，知道期望值该是什么。只有机器能做的事是：核对钉指向的用例真的存在，
+以及判据是实测出来的而不是假设出来的。
+
+这个分工就是生成器被删掉的原因：`new`、`upgrade`、`assign`、`scaffold`、
+`reconcile`、`baseline` 全都要写盘，而写盘面正是那两个真安全问题的出处
+（路径穿越与代码注入，都在 `scaffold` 那条路上）。**生产代码现在零写盘出口。**
 
 ### 在 CI 里
 
@@ -183,7 +185,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.41
+      - uses: mcgrapeng/attest@v2.0.0
         with:
           module: src/auth
 ```
@@ -263,6 +265,17 @@ linter；linter 做得更好的那部分（代码味道、风格、依赖策略�
 运维就绪、并发正确性、容量与规模行为这八项按设计不判 —— 报告每次都把它们列出来，并问
 每项由谁负责。
 
+
+### 判据是规范，不是脚本
+
+25 条判据以**语言中立规范**的形式发布：
+[references/criteria-spec.md](skills/attest/references/criteria-spec.md) 给每一条
+标上 ID、证据类别、测量方法、什么情况下必须报「未实测」、以及是否阻塞。
+**ID 与证据类别是契约，名字不是。**
+
+这意味着 Rust 团队、Go 团队、Java 团队不必换成 Python 就能核同一批判据 ——
+他们实现测量，报告逐行可比。这里的 Python 实现是**参考实现**，不是定义。
+
 ## 报告长什么样
 
 下面这张图就是 attest 自己 fixture（`fixtures/ts-colocated`）的真实输出。工具的输出是中文 ——
@@ -341,11 +354,12 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 - **它不判的八项**：需求是否被正确理解、产品行为、性能、安全、可用性、运维就绪、
   并发正确性、容量与规模行为。报告每次都把它们列出来。计划会问每项由谁负责，
   交付前置条件那一节会点名没人认领的那些。
-- **它不写断言。** `scaffold` 按你的约定写结构与用例名；期望值属于读过需求的人。
-- **对账与基线脚本只生成模板。** 表名与集合名来自计划，但比较逻辑是你的活。
-  带未填槽位的模板会拒绝运行，而不是报一句「没有漂移」。
-- **判定点那几条判据只在「判定点粒度」的计划（`req_plan.py upgrade`）+ L3 推导下
-  硬判。** 旧计划上它们降成提醒，并说清楚。
+- **它不生成计划，也不生成测试。** 计划与测试由 agent 或你写 —— 它读过需求，
+  知道期望值该是什么。attest 只做机器才能做的事：核对钉指向的用例真的存在。
+- **对账与基线脚本是你自己写的。** 表名与集合名来自计划，比较逻辑是你的活。
+  带未填槽位的脚本要拒绝运行，而不是报一句「没有漂移」。
+- **判定点那几条判据只在「判定点粒度」的计划 + L3 推导下硬判。** 旧计划上它们降成
+  提醒，并说清楚。
 - **基于变异的检查只在你要求时跑。** `--mutation-check` 与
   `--discriminating auto|quick|full` 会复制你的代码并故意改坏它 —— 只在你要那份证据时
   才值得这个时间。
@@ -370,16 +384,31 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 
 ## 状态
 
-**在维护中，已发 `v0.1.41`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
+**在维护中，已发 `v2.0.0`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
-仓库里的每个数字都来自一条你能重跑的命令：**59 / 59** 回归套件、**13 / 13** 黄金 fixture、
+仓库里的每个数字都来自一条你能重跑的命令：**50 / 50** 回归套件、**13 / 13** 黄金 fixture、
 **9 / 9** 行为 eval、allowlist 之外 **0** 条安全发现。
+
+### v2.0：工具瘦了，规范胖了
+
+v2.0 删掉了全部生成器 —— `new`、`upgrade`、`assign`、`scaffold`、`reconcile`、
+`baseline` —— 以及反向验证开关。attest 现在有**两条命令**，生产代码**零写盘出口**。
+
+理由是「agent 擅长什么」与「只有机器能做什么」的分工：agent 读过需求，知道期望值，
+可以写计划与测试；而「计划里那个钉指向的用例是不是真的存在」，没有 agent 能稳定做到。
+留着生成器就留着写盘面，而两个真安全问题都出在那里（路径穿越与代码注入，都在
+`scaffold`）。
+
+换来的东西是：判据现在以**语言中立规范**的形式发布
+（[references/criteria-spec.md](skills/attest/references/criteria-spec.md)），
+同样 25 条判据可以被 Rust、Go、Java 实现，报告逐行可比。
 
 已知缺口，全文在 [CHANGELOG.md](CHANGELOG.md)。最要紧的三条：
 
-- **就绪度检查器实现了 TS/JS 与 Python。** Rust 与 Go 只被计划生成器读，然后停在那里 ——
+- **就绪度检查器实现了 TS/JS 与 Python。** Rust 与 Go 停在计划那一层 ——
   对 Rust 或 Go 模块，就绪度检查器退出码 2 并说清楚，而不是去报告一个它看不见的模块。
+  判据规范语言中立，正是为了让这件事变成「写一个测量器」而不是「移植整个工具」。
 - **pytest 的输出不是 attest 能解析的形状**，所以 Python 的真后端 itest 车道保持「未实测」，
   而不是变成一个裁决。
 - **变异引擎有 7 个算子，只碰比较运算符与 `in`。** 这是刻意收窄的；计划是从
@@ -410,19 +439,18 @@ Python 3.11+，就这一样。attest 没有第三方依赖：它驱动你仓库�
 <summary><b>退出码 1 在我的 CI 里是什么意思？</b></summary>
 
 要么有一条实测判据没达标，要么有一条关键判据压根没测到。GitHub Action 默认不因此让
-job 失败（`strict: false`）；`strict: true` 才会。`--self-check` 模式下还有第三种：
-反向验证没通过，说的是**工具**有问题、不是你的模块，attest 会用自己的话说明。
+job 失败（`strict: false`）；`strict: true` 才会。
 
 </details>
 
 <details>
 <summary><b>attest 会往我的仓库里写东西吗？</b></summary>
 
-它读你的仓库、跑你的脚本。计划命令会写**计划文件** —— `new` 建它、`upgrade` 与
-`assign --apply` 改写它 —— `req_plan.py scaffold` 在 `--out-dir` 里写测试文件
-（默认是仓库根），`baseline` 与 `reconcile` 在 `--out`（默认 `scripts/`）里写对拍脚本。
-`--self-check` 与 `--mutation-check` 会先把你的代码复制到临时目录再跑，`--fault-lane`
-也只把注入补丁拷进临时目录、跑完即删 —— 三者都不往你的仓库里写。
+它读你的仓库、跑你的脚本，**不写你的仓库**。v2.0 起生产代码里**零写盘出口** ——
+`req_plan.py` 只剩只读的 `check`。
+
+`--mutation-check` 会先把你的代码复制到临时目录再跑，`--fault-lane` 也只把注入补丁
+拷进临时目录、跑完即删 —— 两者都不往你的仓库里写。运行时碰文件的一切都在临时目录里。
 
 还有一处，但**只有你要求时才写**：`--snapshot` 会把这次的机器可读结果存成
 `.attest/<模块路径>.json`，好让下次跑能跟它比。不带这个开关，什么都不写。
@@ -440,9 +468,11 @@ job 失败（`strict: false`）；`strict: true` 才会。`--self-check` 模式�
 <details>
 <summary><b>它能替我把计划填了吗？</b></summary>
 
-判定点计划里那三列是判断题，attest 不替你判断。但 `req_plan.py assign` 让它能一批一批地
-填：把还没答的判定点以 JSONL 工单交出来，答案收回来后逐条校验再写回 —— 归属了计划里
-没有的不变式、理由等于没说的豁免、钉到不存在的用例，都退回来留给人。
+判定点计划里那三列是判断题，attest 不替你判断 —— 它只核对：归属了计划里没有的不变式、
+理由等于没说的豁免、钉到不存在的用例，都会被点名。
+
+v2.0 起没有批量填写的命令了（`assign` 已删）：生成与填写由 agent 做，它读过需求，
+知道每条判定点该归到哪条不变式。attest 留着的是**核**的那一半。
 
 </details>
 

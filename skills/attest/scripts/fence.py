@@ -2,7 +2,6 @@
 """把报告渲染成**不会被内容打破**的围栏代码块。
 
     python3 fence.py <报告文件>          # 打到 stdout
-    python3 fence.py <报告文件> -o <出>  # 写到文件
 
 **为什么需要**（2026-12-15 安全审查 P1-3）：
 
@@ -63,8 +62,6 @@ def render(text: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("report", help="报告文件路径")
-    ap.add_argument("-o", "--out", default=None,
-                    help="输出文件（默认打到 stdout）")
     args = ap.parse_args()
 
     path = Path(args.report)
@@ -74,13 +71,9 @@ def main() -> int:
         print(f"读不了报告文件：{e}", file=sys.stderr)
         return 2
 
-    out = render(text)
-    if args.out:
-        Path(args.out).write_text(out, encoding="utf-8")
-        print(f"已渲染围栏代码块（最长反引号串 {longest_backtick_run(text)}）"
-              f" → {args.out}")
-    else:
-        sys.stdout.write(out)
+    # **只打到 stdout**（2026-12-20）：原来还有 `-o <出>` 写文件的口子，
+    # 而生产代码的写盘出口应当是零。GitHub Action 那边本来就用 stdout 重定向。
+    sys.stdout.write(render(text))
     return 0
 
 

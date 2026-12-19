@@ -409,7 +409,6 @@ def main() -> int:
     import os as _os
     import decision_points  # noqa: E402
     import mutation_check  # noqa: E402
-    import selfcheck  # noqa: E402
     _saved = {k: _os.environ.get(k) for k in
               ("NPM_TOKEN", "NODE_AUTH_TOKEN", "PIP_INDEX_URL",
                "UV_INDEX_SECRET_PASSWORD", "AWS_SECRET_ACCESS_KEY")}
@@ -422,7 +421,6 @@ def main() -> int:
         # mutation_check / decision_points 还在放行 NPM_/PIP_/UV_ 前缀。
         builders = {
             "readiness.child_env": child,
-            "selfcheck._child_env": selfcheck._child_env(),
             "decision_points._node_env": decision_points._node_env(),
             "mutation_check._child_env": mutation_check._child_env(),
         }

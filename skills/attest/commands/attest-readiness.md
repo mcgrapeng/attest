@@ -65,6 +65,10 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <仓库根> \
 
 ## 相关命令
 
-- `/attest-full` —— 全开档（--repeat 3 --mutation-check --fault-lane）
 - `/attest-check` —— 只核对计划里的钉（0.08 秒）
-- `/attest-verify` —— 反向验证：证明这套判据抓得住缺陷
+
+## 判据规范
+
+25 条判据的**语言中立定义**（测量方法、证据类别、未实测条件）见
+`references/criteria-spec.md`。那一份是实现的依据，也是别的语言实现者的依据 ——
+判据 ID 与分类是契约，名字不是。

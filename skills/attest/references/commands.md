@@ -1,6 +1,6 @@
 # 命令、开关与安全须知
 
-命令怎么跑、开关什么意思、它会动你的仓库什么，以及反向验证怎么用。
+两条命令怎么跑、开关什么意思、它会动你的仓库什么。
 
 ## 安全须知（`readiness.py` 会做什么）
 
@@ -46,18 +46,17 @@
   unset 掉、改用 `--database-url` 传（它不读环境变量，所以不会进子进程环境）；
   或者设 `PGHOST` / `PGUSER` / `PGDATABASE`，口令让 `psql` 从 `.pgpass` 读 ——
   只上 `.pgpass` 不够，schema 判定只读 `PG*` 变量，没有它们就判「未实测」。
-- **只读为主**：`readiness.py` 不改用户仓库的任何文件 —— 故障车道只把注入补丁拷进一个
-  临时目录、跑完即删，补丁与规格从不落进你的仓库。「不写用户仓库」由行为层测试钉住
-  （跑完 fixture 仓库的文件集合不变）；静态闸门只证明「除那两个临时目录豁免外没有
-  写盘调用」，**证明不了**豁免的目标一定在临时目录，也**证明不了**新增任何未列名的
-  写盘调用都会红 —— 别把它读成比它更强的保证。会写盘的是 `req_plan.py` 的六个命令：
-  `new` 建计划文件、`upgrade` 与 `assign --apply` 原地改写它、`scaffold` 在
-  `--out-dir` 里写测试文件（写入范围被限制在 `--out-dir` 与仓库根之内；钉里带 `..`
-  或绝对路径 ⇒ 拒绝并报红，不写盘）、`baseline` 与 `reconcile` 在 `--out`（默认
-  `scripts/`）里写对拍脚本（文件已存在时要 `--force` 才覆盖）。
-  **工具自己拼的输出路径也不能跑出仓库** —— `new` 的默认路径由 feature 名拼出来
-  （位置参数，可以带 `..`）⇒ 带 `..` 的 feature 名会被拒绝并报红，不写盘；
-  显式 `--out` 指向仓库外只**提示**不拒绝（那是用户自己的选择）。
+- **只读为主，全程不改你的仓库**（2026-12-20 收缩后）：`readiness.py` 不改用户仓库的任何文件 ——
+  故障车道只把注入补丁拷进一个临时目录、跑完即删，补丁与规格从不落进你的仓库；
+  变异车道跑在仓库副本里。`req_plan.py` 现在**只剩 `check` 一个子命令，它是只读的**
+  ⇒ **生产代码里零写盘出口**（生成类命令 `new` / `upgrade` / `assign` / `scaffold` /
+  `reconcile` / `baseline` 已全部删除）。
+  「不写用户仓库」由行为层测试钉住（跑完 fixture 仓库的文件集合不变）；静态闸门只证明
+  「除那两个临时目录豁免外没有写盘调用」，**证明不了**豁免的目标一定在临时目录，也
+  **证明不了**新增任何未列名的写盘调用都会红 —— 别把它读成比它更强的保证。
+  **为什么删掉生成器**：留着它们就留着一堆写盘面，而路径穿越与代码注入两个安全问题
+  都出在 `scaffold` 那条路上。生成计划与测试是 agent 的活（它读过需求，知道期望值）；
+  核对这个钉指向的用例是不是真的存在，才是机器的活。
 - **快照是显式 opt-in 的写盘**：`--snapshot` 会把这次的机器可读结果存成
   `.attest/<模块路径>.json`（好让下次 `--compare` 能比）。**不带这个开关，什么都
   不写** —— 默认路径上 attest 仍然不改你的仓库。快照按**模块路径**分开
@@ -126,68 +125,19 @@
 缺口而不是契约违反 —— 判 fail 会让几乎所有仓库立刻红灯，所以只报位置与计数，供 agent
 驱动补测试。
 
-## 反向验证：证明这套判据抓得住东西
-
-一个只输出绿色的判定工具，用户只能相信它的绿。`--self-check` 让工具**证明自己能失败**：
-
-```bash
-python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> --self-check
-```
-
-它把仓库复制到临时副本，往副本里注入一个**已知缺陷**，再跑一遍判据，看它是否翻红：
-
-| 注入 | 期望翻红的判据 |
-| --- | --- |
-| `drop-test` —— 清空一个引用了模块导出的测试文件 | 导出的逻辑都有测试（pass → fail） |
-| `inject-sleep` —— 往测试里插一个固定等待 | 测试卫生（pass → warn） |
-
-结论三种：**反向验证通过** / **反向验证未通过**（注入前就不绿，或注了也没翻红）
-/ **没有可注入的故障目标**（模块没有测试文件 —— 那是"没法证明"，不是"证明没问题"）。
-后两种退出码 1 —— 这是**工具自检**的结果，与模块本身的判定无关。
-
-副本**默认不带 `node_modules`**，所以大部分仓库在副本里跑不动测试：这时翻红的是静态判据，
-报告会明说「副本里跑不动测试」。要连实测项一起证明，加 `--self-check-deps`：
-
-```bash
-python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
-  --self-check --self-check-deps
-```
-
-它把 `node_modules` / `.venv` **软链**进副本（不复制体积）⇒ 副本里能真跑测试 ⇒
-反向验证能覆盖**实测类**判据（测试是否绿、覆盖率），不只是静态判据。
-
 ## 常用命令
 
 ```bash
-# 1. 生成需求测试计划骨架
-python3 "$SKILL_DIR/scripts/req_plan.py new <feature> \
-  --repo <根> --module <子路径>
+# 1. 核对计划里的每一个钉（纯静态，0.08 秒）
+python3 "$SKILL_DIR/scripts/req_plan.py" check <计划文件> --repo <根>
 
-# 2. 从计划生成测试工具包骨架（按仓库约定）
-python3 "$SKILL_DIR/scripts/req_plan.py scaffold \
-  <计划文件> --repo <根> [--out-dir <生成根>]
-
-# 3. 核对计划 vs 代码实况
-python3 "$SKILL_DIR/scripts/req_plan.py check <计划文件> --repo <根>
-
-# 3'. 按计划的数据一致性节生成对账脚本骨架（跨存储才有意义）
-python3 "$SKILL_DIR/scripts/req_plan.py reconcile <计划文件> --repo <根> \
-  [--out scripts/reconcile-<模块>.ts]
-
-# 3''. 生成基线对拍脚本骨架（比「现在」与「当初的快照」）
-python3 "$SKILL_DIR/scripts/req_plan.py baseline <计划文件> --repo <根> \
-  [--out scripts/baseline-<模块>.ts]
-#   填完 <待填> 后在 package.json 里加一条
-#   "eval:baseline:check:<模块>": "tsx scripts/baseline-<模块>.ts"
-#   ⇒ readiness 才会认出这条车道并真跑它
-
-# 4. 模块交付就绪度判定（一条命令，实测）
-python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> \
+# 2. 模块交付就绪度判定（一条命令，实测）
+python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
   [--plan <计划文件>] [--include-itest] [--test-tenant <名字或前缀>] \
   [--repeat 2] [--json]
 
-# 5. 先看会执行哪些仓库脚本（不执行）
-python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> --dry-run
+# 3. 先看会执行哪些仓库脚本（不执行）
+python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> --dry-run
 ```
 
 `readiness.py` 的常用参数：
@@ -199,7 +149,6 @@ python3 "$SKILL_DIR/scripts/readiness.py <模块路径> --repo <根> --dry-run
 | `--compare [上次.json]` | 与上一次的 `--json` 输出对比，报出哪些判据变好、变差、新暴露、**信号丢了**。不带文件名 ⇒ 读默认位置（`<仓库根>/.attest/<模块路径>.json`，**按模块分开**）；默认位置上还没有快照 ⇒ 那是**第一次**（不算错，继续跑并存下这次的）；显式指定的路径不存在 ⇒ 退出码 2 |
 | `--snapshot [文件]` | 把这次的机器可读结果存成快照（下次 `--compare` 用）。**显式要求时才写盘**，默认不改你的仓库。不带文件名 ⇒ 存到默认位置（`.attest/<模块路径>.json`） |
 | `--dry-run` | 只列将要执行的仓库脚本，不执行 |
-| `--self-check` | 反向验证：往**副本**里注入一个已知缺陷，证明判据会翻红（不改你的仓库） |
 | `--include-itest` | 把真后端（itest）车道并进来（要连 PG + 向量库，慢） |
 | `--repeat <遍数>` | 把测试车道跑几遍以判「测试结果可复现」（默认 1 = 不重复，判「未实测」；`--repeat 2` 起比两次结论，flaky 判红） |
 | `--fault-lane` | 跑聚合故障车道：基线一遍 + 每个故障点各一遍全量测试（很贵，**显式 opt-in**；不跑时三条故障判据判未实测且不阻塞。要配合 `--plan` —— 故障点从计划的「故障策略」节编译，没有新增声明故障规格的开关） |

@@ -1,6 +1,6 @@
 """子进程环境白名单 —— 一份实现，四处共用。
 
-`readiness` / `selfcheck` / `decision_points` / `mutation_check` 以前各写一份
+`readiness` / `decision_points` / `mutation_check` 以前各写一份
 `{k: v for k, v in os.environ.items() if ...}`。口径很快就漂了：
 `readiness` 按文档去掉了 `NPM_`/`PNPM_`/`YARN_`/`PIP_`/`UV_` 前缀（它们带着
 仓库凭据 —— npm token、pip index 里的密码 —— 进子进程），`mutation_check`

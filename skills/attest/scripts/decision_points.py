@@ -1338,8 +1338,23 @@ function hasObservableCall(backend, node) {
   let found = false;
   const walk = (n) => {
     if (found) return;
-    if ((n.kind === SK.CallExpression || n.kind === SK.NewExpression) &&
-        observableName(calleeInfo(SK, n).path)) { found = true; return; }
+    if (n.kind === SK.CallExpression || n.kind === SK.NewExpression) {
+      const info = calleeInfo(SK, n);
+      // **`new Error(...)` 不是记日志**（2026-12-20 修的误报）：
+      // 可观测性关键词表里有 "error"（为了匹配 `logger.error(...)`），
+      // 而 `new Error('...')` 的被调方名正好是 "Error" ⇒ 命中 ⇒
+      // 「抛个新错误」被判成「记了日志」。
+      // 实测踩到：`catch (err) { throw new Error('wrapped: ' + err.message); }`
+      // 被判成可观测 —— 而它只是造了个新错误，什么都没记。
+      if (n.kind === SK.NewExpression) {
+        const bare = String(info.name || "").toLowerCase();
+        if (bare === "error" || bare === "typeerror" || bare === "rangeerror") {
+          backend.forEachChild(n, walk);   // 继续找参数里的调用，但跳过自己
+          return;
+        }
+      }
+      if (observableName(info.path)) { found = true; return; }
+    }
     backend.forEachChild(n, walk);
   };
   walk(node);
@@ -1383,6 +1398,47 @@ function rejectBody(SK, call) {
   if (!fn) return null;
   if (fn.kind !== SK.ArrowFunction && fn.kind !== SK.FunctionExpression) return null;
   return fn.body && fn.body.kind === SK.Block ? fn.body : fn;
+}
+
+// 「错误逃逸出这个块」⇒ 块自己不必记日志，由接住它的调用方记。
+//
+// 形状：`catch (e) { ... throw e; }` —— 错误原样往上抛 ⇒ 上游那个
+// `catch` 会处理它（或者它会变成一个未处理的 rejection）。把它判成
+// 「缺可观测性」是**误报**：日志该记在接住它的地方，不是转手的地方。
+//
+// 实测踩到（lumen 的 agent-memory）：
+//   · `service.ts:1456` catch 里 `throw err;` 重新抛出（唯一的错误码是
+//     `isUniqueViolation` 分支，其余原样抛）⇒ 上层记日志；
+//   · `access-service.ts:164-168` catch 里 `throw error;` 重新抛出，
+//     注释明说「真因不能被『未就绪』盖掉」。
+//
+// 判据：块体里有 `throw <标识符>`（且不是 `throw new ...`）⇒ 逃逸。
+function rethrowsInBlock(backend, body) {
+  const SK = backend.syntaxKind;
+  let escapes = false;
+  const walk = (n) => {
+    if (escapes) return;
+    // **不进嵌套函数** —— 嵌套函数里的 throw 不是这个块的逃逸
+    // （`catch { const f = () => { throw err }; f(); }` 里的 throw 属于 f）
+    if (n !== body && (n.kind === SK.FunctionDeclaration ||
+                       n.kind === SK.FunctionExpression ||
+                       n.kind === SK.ArrowFunction)) {
+      return;
+    }
+    if (n.kind === SK.ThrowStatement) {
+      const e = n.expression;
+      // `throw err;`（标识符/属性访问）⇒ 逃逸；
+      // `throw new Error(...)` ⇒ 造了一个新错误，不是转手 ⇒ 不算
+      if (e && (e.kind === SK.Identifier ||
+                e.kind === SK.PropertyAccessExpression)) {
+        escapes = true;
+        return;
+      }
+    }
+    backend.forEachChild(n, walk);
+  };
+  walk(body);
+  return escapes;
 }
 
 function collectErrorBlocks(backend, files) {
@@ -1436,8 +1492,12 @@ function collectErrorBlocks(backend, files) {
     };
     const push = (kind, rangeNode, body, detail) => {
       const span = spanOf(body) || [lineOf(startOf(rangeNode)), endLineOf(rangeNode)];
+      // observable = 块里自己记了日志，**或者**错误原样逃逸出去
+      // （`throw err;` ⇒ 上游接住它并记日志 —— 转手的地方不必再记一遍）
+      const observable = hasObservableCall(backend, body || rangeNode) ||
+        (body ? rethrowsInBlock(backend, body) : false);
       out.push({ file: rel, start: span[0], end: span[1], kind: kind,
-                 observable: hasObservableCall(backend, body || rangeNode),
+                 observable: observable,
                  detail: String(detail || "").slice(0, 80) });
     };
 

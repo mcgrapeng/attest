@@ -1,20 +1,30 @@
 ---
 name: attest
-description: "Use when writing a test plan, checking cross-store drift, or answering can we ship. 写测试计划、核对测试计划、计划跟代码对不上、覆盖哪些测试维度、这个模块能不能交付、交付就绪度、跨存储数据有没有漂、生成测试骨架。Not for code review, perf, security or ops."
+description: "Use when writing a test plan, checking cross-store drift, or answering can we ship. 写测试计划、核对测试计划、计划跟代码对不上、覆盖哪些测试维度、这个模块能不能交付、交付就绪度、跨存储数据有没有漂。Not for code review, perf, security or ops."
 license: MIT
 metadata:
   author: mcgrapeng <mcgrapengzhang@gmail.com>
-  version: "1.0.0"
+  version: "2.0.0"
   tags: [testing, test-plan, delivery, coverage, cross-store]
 ---
 
-# 需求级测试计划
+# 需求级测试计划：核对与判定
 
 ## Purpose
 
 把一条需求变成一份**可核对的**测试工具集：每条行为契约有钉、每个关键流程有测试落点、
 每份产出数据有一致性核对方式、已有能力先复用；然后用一条命令把这个模块的交付前提逐条
 测出来，测不出来的说清缺什么，而不是报个通过。
+
+**attest 只做两件事**：
+
+1. **核对** —— 计划里每个「钉」指向的文件与用例名是不是真的存在。
+2. **判定** —— 用目标仓库自己的测试、覆盖率闸、对账脚本，逐条判据给出证据。
+
+**它不生成计划，也不生成测试。** 生成是 agent 的活（它读过需求，知道期望值是什么）；
+核对是机器的活（只有机器能确认"那个用例名真的在那个文件里"）。这个分工是 2026-12-20
+收缩后的产品边界：留着生成器就留着写盘面，而路径穿越与代码注入两个安全问题都出在
+那里。
 
 ## Prerequisites
 
@@ -23,15 +33,27 @@ metadata:
 - **跨存储的模块**：要能连上 PG 与派生存储（向量库/对象存储），否则对账判「未实测」。
 - 脚本在 `$SKILL_DIR/scripts/`（`$SKILL_DIR` 就是本 skill 所在目录，如 `~/.agents/skills/attest`）。
 
-## 一条命令：交付就绪度判定
+## 两条命令
+
+### 一、核对计划（纯静态，0.08 秒）
+
+```bash
+python3 "$SKILL_DIR/scripts/req_plan.py" check <计划文件> --repo <仓库根>
+```
+
+逐条核对计划里的**钉**：钉指的文件在不在仓库里、**用例名在不在那个文件里**、
+维度答没答、豁免写没写理由。反向也查：被钉文件里没被任何不变式认领的用例 ⇒ 提醒
+（要么测试多余，要么漏了一条不变式）。
+
+**红的别改钉来骗过检查** —— 钉该指哪就指哪。改钉 = 把没测到的东西说成测到了。
+
+### 二、交付就绪度判定（默认 ~1 秒）
 
 ```bash
 python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
   [--plan <需求测试计划>] [--include-itest] [--test-tenant <名字或前缀>] \
   [--mutation-check] [--repeat <遍数>] [--fault-lane] [--json]
 ```
-
-`$SKILL_DIR` = 本 skill 所在目录（SKILL.md 的父目录；写命令时用它的绝对路径）。
 
 回答的是：**这个模块的交付前提里，哪些已被实测证明、哪些还没被证明、哪些本工具判不了。**
 它不是「能不能交付给客户」的裁决 —— 需求理解、产品行为、性能、安全、可用性、运维就绪
@@ -60,8 +82,8 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
 | 断言的期望值独立 | 静态 | 期望值取自被测对象自身 ⇒ 提醒 |
 | 计划与机器推导对齐 | 静态 | 反推判定点，与计划双向对账（`--plan`） |
 | 应有判定点覆盖到位 | 静态 | 高危判定点有认领或豁免（`--plan`） |
-| 不变式有判定点 | 静态 | 每条不变式有判定点认领（`--plan`）；复合不变式可豁免（语法见 workflow.md） |
-| 错误路径从未被测试触达 | 静态 | 错误处理块 + 行级覆盖率：整块未覆盖即从未触达（只提醒） |
+| 不变式有判定点 | 静态 | 每条不变式有判定点认领（`--plan`） |
+| 错误路径从未被测试触达 | 静态 | 错误处理块 + 行级覆盖率（只提醒） |
 | 错误处理缺可观测性 | 静态 | 块里没有日志/上报/指标调用（只提醒） |
 | 依赖故障可容忍 | 实测 | 逐个故障点注入 + 无注入基线比对（`--fault-lane`） |
 | 故障行为有断言 | 实测 | 观测日志里有 asserted 事件（`--fault-lane`） |
@@ -76,8 +98,10 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
 **实测的前提**：用项目自己声明的 test 命令（有些项目用 tsx 这类 runner，路径别名要它才
 解析）。裸 `node --test` 会让一堆测试假挂 —— 那测的是假象。
 
-判据的完整口径（怎么测、测不出来时怎么算、报告怎么分层、存储类模块怎么审）：
+**判据的完整口径**（怎么测、测不出来时怎么算、报告怎么分层、存储类模块怎么审）见
 [references/criteria.md](references/criteria.md)。
+**语言中立的判据规范**（别的语言实现者照那份实现即可）见
+[references/criteria-spec.md](references/criteria-spec.md)。
 
 ## 核心原则
 
@@ -86,52 +110,32 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> \
 里有一节**「确认」**：谁确认过、什么时候、依据是什么（人或 agent 都算）。没填 ⇒ `check`
 提醒，报告把"需求覆盖到位"降级并明说「计划未经确认 ⇒ 需求是否被正确理解未获保证」。
 
-**没有钉的不变式等于没测。** "我测了" 不可信，"这条不变式钉在 `service.ts:427` +
+**没有钉的不变式等于没测。** "我测了"不可信，"这条不变式钉在 `service.ts:427` +
 `write-gate-regression.itest.ts`" 才可信。脚本能机械核对的就是这件事：钉指向的文件在不在
-仓库里、矩阵引用的测试文件在不在、车道是不是编的。
+仓库里、矩阵引用的测试文件在不在。
 
 ## 工作流
 
-### 0. 零人工：收到需求就一路走到报告
+### 零人工：收到需求就一路走到报告
 
 **不需要人参与** —— 下面是 agent 拿到「一条需求 + 目标模块」后的完整链条：
 
 | 步 | 做什么 |
 | --- | --- |
-| 1 | **从需求派生不变式**：抽出「这条需求必须永远成立的性质」，一条一条写下来（方法见 references/workflow.md） |
-| 2 | 跑 `new <feature> --repo . --module <路径>` 拿计划骨架（扫存储清单、helper、测试车道、判定点）；**把骨架里的车道、已有能力、存储清单答给他** |
-| 3 | 把不变式与覆盖矩阵填进计划；再用 `upgrade` 把维度表换成判定点粒度 |
-| 4 | 用 `assign` 批量认领判定点：拉清单 → 逐条判归属或写豁免理由 → `--apply` 写回 |
-| 5 | `scaffold` 生成测试骨架，**并把断言填掉**（期望值只有读过需求的 agent 知道） |
-| 5' | 跨存储的模块：`req_plan.py reconcile` 生成对账脚本骨架、填完 `<待填>` 后 readiness 会自动认出并真跑；跟「当初的快照」对拍跑 `baseline` |
-| 6 | 跑 `check`，把红清掉（红的都是真的：钉错了、落点不存在、维度没答） |
-| 7 | 填「确认」节（自己是谁、依据是什么）与「本工具不判定项的归属」八行 |
-| 8 | 跑 `readiness.py`，读交付前置条件：三条齐 ⇒ 可以进交付流程 |
-| 9 | **按报告修 → 复验**：报告点名的行动项逐条修掉再跑一遍 —— 错误路径从未被触达就补用例或在计划里声明豁免、错误处理缺可观测性就补日志或上报、故障被容忍但无断言就在用例里加断言入口、注入后变红就修代码让降级行为符合计划声明（改计划声明要留确认记录）、故障后有残留就修事务边界或加幂等、有策略却没注入成功就修 target 或注入器配置；直到交付前置条件齐备 |
+| 1 | **从需求派生不变式**：抽出「这条需求必须永远成立的性质」，一条一条写下来 |
+| 2 | **写计划**：不变式清单（每条钉到真实存在的用例）+ 覆盖矩阵 + 核心逻辑细节（判定点归属或豁免）+ 数据一致性节（跨存储才写）+ 故障策略节（要跑故障车道才写） |
+| 3 | **填「确认」节**（自己是谁、依据是什么）与「本工具不判定项的归属」八行 |
+| 4 | 跑 `check`，把红清掉（红的都是真的：钉错了、落点不存在、维度没答） |
+| 5 | 跑 `readiness.py`，读交付前置条件：三条齐 ⇒ 可以进交付流程 |
+| 6 | **按报告修 → 复验**：报告点名的行动项逐条修掉再跑一遍 |
 
 **派生不变式这一步没有工具能替你做** —— 只能靠读需求：抽出每句「必须 / 不得 / 应该」，
-每个「如果…就…」落一条，每条路径都要有不变式认领，每条钉到真实存在的用例。展开写法见
-references/workflow.md。
+每个「如果…就…」落一条，每条路径都要有不变式认领，每条钉到真实存在的用例。
 
-**人不需要参与，但痕迹要留下**：第 7 步的「确认」节记的是 agent 的名字与依据（模型的确认
+**人不需要参与，但痕迹要留下**：第 3 步的「确认」节记的是 agent 的名字与依据（模型的确认
 也是一条可追溯的记录，不是"没人反对"）。那八项本工具判不了，由 agent 认领并写明依据。
 
-### 1–9. 线A 的九步
-
-| 步 | 做什么 |
-| --- | --- |
-| 1 | 影响面 + 复用侦察 + 存储清单（`new`） |
-| 2 | 写不变式清单：每条契约钉到真实用例 |
-| 3 | 写覆盖矩阵：边界/错误/并发/重试/降级/隔离各一行 |
-| 4 | 核心逻辑细节：每维度有落点或「不适用」+理由 |
-| 4b | 判定点归属（v2）：三选一 —— 归属 / 落点 / 豁免 |
-| 5 | 新建能力：先证明不能复用；调用点 ≤1 ⇒ 过度设计 |
-| 6 | 数据一致性（跨存储才写）：权威源单一 + 镜像 + 怎么验 |
-| 7 | 约束：不引入中间件 |
-| 8 | 生成测试工具包（`scaffold`），断言留 TODO（agent 填） |
-| 9 | 跑 `check`：核对每一个钉 |
-
-每一步写成什么样、哪些写法会被判红：[references/workflow.md](references/workflow.md)。
+**计划的写法**（每一节写什么样、什么写法会被判红）：[references/workflow.md](references/workflow.md)。
 
 ## Usage（常用命令）
 
@@ -140,40 +144,23 @@ references/workflow.md。
 | 命令 | 用途 | 耗时 |
 | --- | --- | --- |
 | `/attest-check <计划>` | 核对每一个钉（文件、用例名、维度、豁免） | ~0.1s |
-| `/attest-readiness <模块>` | 交付就绪度判定（默认档） | ~1s |
-| `/attest-full <模块>` | 全开档：`--repeat 3 --mutation-check --fault-lane` | ~2.5s |
-| `/attest-compare <模块>` | 与上次快照比：变好 / 变差 / 新暴露 / 信号丢了 | ~1s |
-| `/attest-new <需求名>` | 生成计划骨架 | ~1s |
-| `/attest-plan <需求名>` | 计划全流程（骨架 → 填 → 升级 → 认领 → 生成 → 核对） | 分钟级 |
-| `/attest-scaffold <计划>` | 生成测试骨架（断言留 TODO） | ~1s |
-| `/attest-drift <计划>` | 跨存储对账（生成脚本，或跑你已有的那个） | 秒级 |
-| `/attest-verify <模块>` | 反向验证：往副本注入已知缺陷，验证判据翻红 | 分钟级 |
-
-命令文件在 `commands/` 下（一个 agent 目录一份软链 ⇒ 同一批文件不会漂）。
+| `/attest-readiness <模块>` | 交付就绪度判定 | ~1s |
 
 **脚本**都直接用 `python3` 跑（没有 `run_script` 包装层）：
 
 | Script | 用途 |
 | --- | --- |
-| `scripts/req_plan.py new` | 生成计划骨架（扫存储、helper、车道） |
-| `scripts/req_plan.py upgrade` | 维度表换成判定点粒度 |
-| `scripts/req_plan.py assign` | 拉待填判定点清单 / 校验后写回 |
-| `scripts/req_plan.py scaffold` | 生成测试骨架（断言留 TODO） |
-| `scripts/req_plan.py check` | 核对每一个钉（文件、用例名、维度、豁免） |
-| `scripts/req_plan.py reconcile` | 按计划的数据一致性节生成对账骨架 |
-| `scripts/req_plan.py baseline` | 按计划的数据一致性节生成基线对拍骨架 |
+| `scripts/req_plan.py check` | 核对计划里的每一个钉 |
 | `scripts/readiness.py` | 交付就绪度判定（跑仓库自己的车道与闸） |
-| `scripts/selfcheck.py` | 工具自检：往副本注入已知缺陷，验证判据翻红 |
 
 ```bash
-# 生成计划骨架 / 生成测试骨架 / 核对计划 / 交付就绪度判定
-python3 "$SKILL_DIR/scripts/req_plan.py" new <feature> --repo <根> --module <子路径>
-python3 "$SKILL_DIR/scripts/req_plan.py" scaffold <计划文件> --repo <根>
-python3 "$SKILL_DIR/scripts/req_plan.py" check <计划文件> --repo <根>
-python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> [--plan <计划文件>]
+# 核对计划
+python3 "$SKILL_DIR/scripts/req_plan.py" check <计划文件> --repo <仓库根>
+# 交付就绪度判定
+python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <仓库根> [--plan <计划文件>]
 ```
 
-开关的含义、`--dry-run` 看会跑什么、`--self-check` 反向验证、写入边界与安全须知：
+开关的含义、`--dry-run` 看会跑什么、写入边界与安全须知：
 [references/commands.md](references/commands.md)。
 
 常见错法（会判红或产生假绿的写法）：[references/pitfalls.md](references/pitfalls.md)。
@@ -199,15 +186,13 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> [--plan <�
 
 - **它不是「能不能交付给客户」的裁决**：需求理解、产品行为、性能、安全、可用性、运维
   就绪、并发正确性、容量与规模行为 —— 这八项按设计不判，报告里固定列出。
-- **只读 TS/JS 与 Python**：就绪度检查器只认这两族（Rust/Go 只到计划生成器）。
+- **它不生成计划，也不生成测试**：计划与测试由 agent 或人写，attest 只核对与判定。
+- **只读 TS/JS 与 Python**：就绪度检查器只认这两族。
 - **不替代覆盖率看板**：它驱动仓库自己的闸门，读那个数字；仓库没有闸门时它自己测兜底。
 - **静态信号永远不能单独支撑「通过」**：需要一条实测判据通过。
-- **它不写断言**：`scaffold` 只生成结构与用例名，断言留给读过需求的 agent 或人。
-- **它不改你的仓库**：`readiness.py` 不写用户仓库的任何文件 —— 故障车道只把注入补丁
-  拷进一个临时目录、跑完即删，补丁与规格从不落进你的仓库（跑完 fixture 仓库的文件
-  集合不变，这条由行为层测试钉住）。会写盘的是计划命令 —— `new` 建计划文件、`upgrade`
-  与 `assign --apply` 原地改写它、`scaffold` 在 `--out-dir` 里写测试骨架、`baseline`
-  与 `reconcile` 在 `--out`（默认 `scripts/`）里写对拍脚本。
+- **它不改你的仓库**：`readiness.py` 不写用户仓库的任何文件；`req_plan.py check` 是只读的。
+  生产代码**零写盘出口** —— 运行时碰文件的一切（变异副本、故障注入补丁）都在临时目录里。
+  会写盘的操作（故障车道暂存补丁、变异副本）**全部在临时目录里**，跑完即删。
 - **故障注入产出证据，不判「系统健壮」**：`--fault-lane` 往仓库自己的聚合测试命令里
   一次注入一个故障点，判定按**无注入基线**归因（基线绿 + 注入后红才算不可容忍，
   **不看失败文本**）。注入方式是**进程内拦截** —— 注进去的是假故障，与真实断网/停容器
@@ -220,8 +205,9 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <根> [--plan <�
 
 | 文件 | 什么时候看 |
 | --- | --- |
+| [criteria-spec.md](references/criteria-spec.md) | **语言中立的判据规范** —— 实现判据的依据 |
 | [criteria.md](references/criteria.md) | 某条判据到底怎么测、报告怎么分层 |
-| [workflow.md](references/workflow.md) | 写计划的某一步、什么写法会被判红 |
+| [workflow.md](references/workflow.md) | 计划的每一节怎么写、什么写法会被判红 |
 | [commands.md](references/commands.md) | 跑命令、传开关、担心它动仓库 |
 | [pitfalls.md](references/pitfalls.md) | 判红了、或者结果可疑 |
 | [cross-store-reconciliation.md](references/cross-store-reconciliation.md) | 跨存储模块怎么做对账（真实案例） |

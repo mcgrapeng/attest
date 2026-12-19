@@ -46,6 +46,7 @@ from req_plan import (  # noqa: E402
     test_case_names,
 )
 from decision_points import HIGH_RISK_KINDS, dp_key, normalize_dp_id  # noqa: E402
+from code_strip import strip_js_code  # noqa: E402
 import discriminate  # noqa: E402
 from error_blocks import extract_error_blocks  # noqa: E402
 import fault_inject  # noqa: E402
@@ -163,7 +164,7 @@ class Module:
 
 
 #: 给子进程的环境：只透传白名单里的，其余不透传。
-#: 实现与口径都在 `proc_env`（`selfcheck` / `decision_points` /
+#: 实现与口径都在 `proc_env`（`decision_points` /
 #: `mutation_check` 用同一份）—— 各写一份时白名单漂过。
 child_env = proc_env.child_env
 
@@ -1695,6 +1696,15 @@ def _uncovered_of(cov: dict, rel: str, files: list[str]) -> set[int] | None:
     覆盖率键必须**唯一**对上 `files` 里的一个源文件：`src/a/app.py` 与
     `lib/app.py` 共用一个 `app.py` 键时，只命中一条也会让 `len(hits) == 1`
     成立 —— 拿其中一个的未覆盖行去判另一个的块，等于把缺口告警静默丢掉。
+
+    **两种「拿不到」要分得清**（2026-12-20）：
+    · **文件根本不在覆盖率表里** ⇒ 那个文件压根没被覆盖率闸测到
+      （node 只报告被测试真正加载过的文件）⇒ 这是**覆盖缺口**，要说出来；
+    · 文件在表里但没有 `uncovered` 键 ⇒ 覆盖率数据形状不对（老版 node
+      不输出未覆盖行）⇒ 这是**工具能力不足**。
+
+    两种都返回 None（调用方不得当成「没有未覆盖行」），但**理由不同** ⇒
+    由调用方按需要区分。
     """
     keys = [k for k in cov if k != "__all__" and _cov_path_match(k, rel)]
     if len(keys) != 1:
@@ -1706,6 +1716,11 @@ def _uncovered_of(cov: dict, rel: str, files: list[str]) -> set[int] | None:
     if "uncovered" not in rec:
         return None
     return set(rec["uncovered"])
+
+
+def _file_in_coverage_table(cov: dict, rel: str) -> bool:
+    """这个文件在覆盖率表里吗（有没有被覆盖率闸测到）。"""
+    return any(k != "__all__" and _cov_path_match(k, rel) for k in cov)
 
 
 def _block_text(root: Path, b) -> str:
@@ -1744,10 +1759,14 @@ def check_error_blocks(m: Module, root: Path,
     merged = _merge_lane_coverage(cov or {}, itest_cov)
     unexercised: list = []
     no_data: list = []
+    not_measured: list = []          # 文件压根没被覆盖率闸测到（覆盖缺口）
     for b in an.blocks:
         unc = _uncovered_of(merged, b.file, files)
         if unc is None:
-            no_data.append(b)
+            if _file_in_coverage_table(merged, b.file):
+                no_data.append(b)      # 在表里但没有 uncovered 键 ⇒ 工具能力不足
+            else:
+                not_measured.append(b)  # 不在表里 ⇒ 这个文件没被覆盖率闸测到
             continue
         if set(range(b.start_line, b.end_line + 1)) <= unc:
             unexercised.append(b)
@@ -1757,11 +1776,23 @@ def check_error_blocks(m: Module, root: Path,
     ev1 = [f"{b.file}:{b.start_line}-{b.end_line} {b.kind} {b.detail}"
            for b in unexercised]
 
-    if no_data:
+    if no_data or not_measured:
+        parts = []
+        if not_measured:
+            files_nm = sorted({b.file for b in not_measured})
+            parts.append(
+                f"{len(not_measured)}/{len(an.blocks)} 个错误处理块所在文件"
+                f"**没被覆盖率闸测到**（{len(files_nm)} 个文件不在覆盖率表里 —— "
+                f"node 只报告被测试真正加载过的文件）"
+                + ("：" + "、".join(files_nm[:3]) if files_nm else ""))
+        if no_data:
+            parts.append(
+                f"另 {len(no_data)} 个块所在文件在覆盖率表里但没有未覆盖行数据"
+                "（老版 node 不输出未覆盖行）")
         c1 = Check(k1, t1, "untested",
-                   f"{len(no_data)}/{len(an.blocks)} 个错误处理块所在文件拿不到行级"
-                   f"未覆盖数据（覆盖率记录里没有 `uncovered` 键）⇒ 判不了，"
-                   f"不得当成「都触达了」；另 {len(unexercised)} 个块确定从未被触达",
+                   "；".join(parts)
+                   + f" ⇒ 判不了，不得当成「都触达了」；"
+                   f"另 {len(unexercised)} 个块确定从未被触达",
                    ev1,
                    "给这些文件补行级覆盖率（node --experimental-test-coverage / "
                    "pytest-cov）后重跑",
@@ -2158,6 +2189,30 @@ def split_env_cmd(cmd: str) -> tuple[dict[str, str], list[str]]:
     return env, argv
 
 
+#: 命令里出现这些 ⇒ 它是一条 **shell 复合命令**，不能当 argv 直接跑。
+#:
+#: `pnpm run a && pnpm run b` 用 shlex 拆出来是
+#: `['pnpm','run','a','&&','pnpm','run','b']` ⇒ 不带 shell 传给 subprocess
+#: ⇒ `pnpm` 把 `&&` 当成自己的参数，**只跑第一条**（实测踩到：链式 8 个闸
+#: 只跑到第 1 个，后面 7 个的覆盖率数据全丢 ⇒ 依赖它的判据误判成「没测到」）。
+#:
+#: **重定向也算**：`cmd > out.txt` 拆成 argv 后 `>` 与文件名会变成
+#: **普通参数** ⇒ runner 会把 `>` 当成要跑的文件名（或者干脆报错）。
+#: 那不是「跑法不同」，那是**命令跑错了**。
+_SHELL_OP_RE = re.compile(
+    r"(?:^|\s)(?:&&|\|\||;|\||&)(?:\s|$)"      # 操作符
+    r"|\$\(|`"                                  # 命令替换
+    r"|(?:^|\s)>{1,2}(?!=)"                    # 输出重定向（`>>` / `>`，排除 `>=`）
+    r"|(?:^|\s)<{1,2}(?!=)"                    # 输入重定向
+    r"|(?:^|\s)>{1,2}[0-9]*>"                  # `2>&1` 这类 fd 复制
+)
+
+
+def needs_shell(cmd: str) -> bool:
+    """这条命令是不是 shell 复合命令（带 `&&` / `|` / `;` / 重定向 / 命令替换）。"""
+    return bool(_SHELL_OP_RE.search(cmd))
+
+
 def effective_argv(cmd: str, *, strip_test_globs: bool = False
                    ) -> tuple[dict[str, str], list[str]]:
     """这条仓库脚本**实际**会用什么 argv ⇒ (env 覆盖, argv)。
@@ -2174,6 +2229,14 @@ def effective_argv(cmd: str, *, strip_test_globs: bool = False
       （`tsx scripts/reconcile.ts test/*.test.ts` ⇒ 只跑 `tsx scripts/reconcile.ts`）。
 
     `strip_test_globs=True` 走后者那套。
+
+    **含 shell 运算符的命令必须走 shell**（2026-12-20 修的 bug）：
+    `pnpm run a && pnpm run b` 这种链式命令，shlex 拆出来是
+    `['pnpm','run','a','&&','pnpm','run','b']` —— 直接当 argv 传给
+    `subprocess.run`（无 shell）⇒ `pnpm` 把 `&&` 和后面的当成**自己的参数**，
+    只跑第一条（实测：链式跑 8 个闸，**只跑到了第 1 个**）。
+    ⇒ 后面 7 个闸的覆盖率数据全丢 ⇒ 依赖它们的判据误判成「没测到」。
+    现在这类命令交给 shell 执行（`/bin/sh -c`），语义与人在终端里敲一样。
     """
     import shlex
     env: dict[str, str] = {}
@@ -2442,6 +2505,29 @@ def _insert_coverage_flags(argv: list[str], flags: list[str]) -> list[str]:
     return argv + flags
 
 
+def _insert_coverage_flags_shell(cmd: str, flags: list[str]) -> str:
+    """shell 版：把覆盖率参数插到**文件参数之前**。
+
+    shell 复合命令（`a && b`）里每一段都要插 —— 只插第一段的话，后面的段
+    拿不到覆盖率参数，那一段的覆盖率数据就丢了。
+
+    按 `&&` / `||` / `;` 拆段（不处理引号内的这些字符 —— 仓库脚本里
+    极少出现，而拆错了会让命令跑不起来 ⇒ 宁可少插）。
+    """
+    parts = re.split(r"(\s*&&\s*|\s*\|\|\s*|\s*;\s*)", cmd)
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        # 偶数下标是命令段，奇数下标是分隔符
+        if i % 2 == 0 and part.strip():
+            seg = part.strip()
+            tokens = seg.split(" ")
+            new = _insert_coverage_flags(tokens, flags)
+            out.append(" ".join(new))
+        else:
+            out.append(part)
+    return "".join(out)
+
+
 def run_gate(ws: Path, name: str, cmd: str, extra: list[str] | None = None,
              timeout: int = 900) -> tuple[int, str, dict[str, str]]:
     """跑仓库自己的脚本 ⇒ (退出码, 输出, 注入的环境)。"""
@@ -2454,8 +2540,25 @@ def run_gate(ws: Path, name: str, cmd: str, extra: list[str] | None = None,
     if bin_dir.is_dir():
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     try:
-        r = subprocess.run(argv, cwd=ws, capture_output=True, text=True,
-                           encoding="utf-8", timeout=timeout, env=env)
+        if needs_shell(cmd):
+            # **shell 复合命令**（`a && b` / `a | b` / `a; b`）⇒ 交给 shell。
+            # 不走这条路的话，`&&` 会被当成 runner 的普通参数 ⇒ 只跑第一条
+            # （2026-12-20 实测踩到：链式 8 个闸只跑到第 1 个）。
+            #
+            # **安全边界**：命令本身来自目标仓库的 package.json（不是外部
+            # 输入），且经过 `script_allowed` 白名单；shell 只让它按仓库作者
+            # 写的样子执行 —— 与人在该仓库里敲这条命令等价。
+            shell_cmd = cmd
+            if extra:
+                # 覆盖率参数也要进 shell 命令 —— 只改 argv 的话它们就丢了
+                # （`extra` 的用法是把 node 的选项插到文件参数之前）。
+                shell_cmd = _insert_coverage_flags_shell(cmd, extra)
+            r = subprocess.run(shell_cmd, shell=True, cwd=ws, capture_output=True,
+                               text=True, encoding="utf-8", timeout=timeout,
+                               env=env)
+        else:
+            r = subprocess.run(argv, cwd=ws, capture_output=True, text=True,
+                               encoding="utf-8", timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return 124, f"{name}: 超时（{timeout}s）", env_over
     except FileNotFoundError as e:
@@ -3168,6 +3271,85 @@ def fixed_waits_in_python(text: str) -> list[tuple[int, str]]:
     return out
 
 
+# TS/JS 侧：轮询循环体内的 sleep 是**退避间隔**，不算固定等待。
+#
+# **为什么 TS 侧要单独做**（2026-12-20）：Python 侧靠 AST 判循环体，
+# TS 侧原来只有一条正则 ⇒ `while (!cond) { await sleep(5); }` 这种
+# **标准轮询写法**被报成固定等待。实测踩到：两个真实文件里的
+# `waitUntil` / `while (!events.some(...))` 轮询都被误报 ⇒
+# 报告里出现"2 处固定等待"，而那两处恰恰是**正确写法**。
+# 误报比漏报更伤 —— 它让人不再相信整份报告。
+#
+# 判据：调用点在 `while` / `for` / `do-while` 的**循环体**里 ⇒ 放行。
+# 用花括号配对找循环体范围（跳过字符串与注释，偏移量保持不变）。
+_TS_LOOP_RE = re.compile(
+    r"\b(?:while|for)\s*\(", re.M)
+
+
+def _ts_loop_body_spans(text: str) -> list[tuple[int, int]]:
+    """TS/JS 里所有循环体的字符区间 [(起, 止)]（半开区间）。
+
+    实现：找到 `while (` / `for (`，配平括号找到循环头，
+    再从循环头后找第一个 `{`，配平花括号得到循环体范围。
+    跳过字符串与注释（用 `code_strip.strip_js_code`，它保持偏移量不变）。
+    """
+    blanked = strip_js_code(text)
+    spans: list[tuple[int, int]] = []
+    for m in _TS_LOOP_RE.finditer(blanked):
+        # 循环头：从 `(` 开始配平
+        depth = 0
+        i = m.end() - 1
+        while i < len(blanked):
+            if blanked[i] == "(":
+                depth += 1
+            elif blanked[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        else:
+            continue
+        head_end = i + 1
+        # 循环体：第一个 `{` 到配平的 `}`
+        j = text.find("{", head_end)
+        if j < 0:
+            continue
+        depth = 0
+        k = j
+        while k < len(blanked):
+            c = blanked[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        else:
+            continue
+        spans.append((j, k + 1))
+    return spans
+
+
+def fixed_waits_in_ts(text: str) -> list[tuple[int, str]]:
+    """TS/JS 文件里的固定等待：[(行号, 源码片段)]。
+
+    - 只算**正时长**的字面量等待；
+    - **轮询循环体内的等待放行**（退避间隔，不是时间依赖）；
+    - 字符串与注释里的 "sleep(0.5" 不算（先 strip 再匹配）。
+    """
+    blanked = strip_js_code(text)
+    spans = _ts_loop_body_spans(text)
+    out: list[tuple[int, str]] = []
+    for mm in _FIXED_WAIT_RE.finditer(blanked):
+        if any(a <= mm.start() < b for a, b in spans):
+            continue
+        line = blanked[:mm.start()].count("\n") + 1
+        snippet = text[mm.start():mm.end()].strip()
+        out.append((line, snippet))
+    return out
+
+
 def check_test_hygiene(m: Module) -> Check:
     """测试卫生：固定等待（flaky 源）与不清理（残留源）。
 
@@ -3200,9 +3382,8 @@ def check_test_hygiene(m: Module) -> Check:
             for line, snippet in fixed_waits_in_python(text):
                 sleeps.append(f"{rel}:{line} 固定等待 {snippet!r}")
         else:
-            for mm in _FIXED_WAIT_RE.finditer(text):
-                line = text[:mm.start()].count("\n") + 1
-                sleeps.append(f"{rel}:{line} 固定等待 {mm.group(0)!r}")
+            for line, snippet in fixed_waits_in_ts(text):
+                sleeps.append(f"{rel}:{line} 固定等待 {snippet!r}")
         waiver = _NO_DB_WRITES_RE.search(text)
         if waiver:
             reason = waiver.group("reason").strip()
@@ -3448,7 +3629,7 @@ _PY_IFACE_BASES = ("Protocol", "ABC", "ABCMeta", "Generic", "TypedDict")
 
 
 def python_package_dir(m: Module) -> Path | None:
-    """src 布局里的包目录（src/<pkg>/__init__.py）—— 实现在 module_names（与 selfcheck 共用）。"""
+    """src 布局里的包目录（src/<pkg>/__init__.py）—— 实现在 module_names。"""
     return module_names.python_package_dir(m.base)
 
 def python_test_cmd(m: Module, root: Path) -> tuple[str | None, list[str]]:
@@ -3828,8 +4009,33 @@ def module_exports(m: Module,
     return out
 
 
+def _classify_uncovered_exports(exports: dict[str, str], test_text: str,
+                                prod_text: str) -> tuple[list[str], list[str]]:
+    """把「测试里没引用」的导出分成两类。
+
+    返回 (被别处调用但没测, 全仓没人用)。
+
+    `prod_text` 必须是**排除模块自身源码**后的全仓非测试源码 ——
+    导出的定义处当然含它自己的名字，不排除的话每个导出都会匹配上。
+    """
+    dead: list[str] = []
+    unused: list[str] = []
+    for nm, where in sorted(exports.items()):
+        if re.search(r"\b" + re.escape(nm) + r"\b", test_text):
+            continue
+        if prod_text and re.search(r"\b" + re.escape(nm) + r"\b", prod_text):
+            dead.append(f"{nm}（{where}）— 被别处调用，但没有测试引用")
+        else:
+            unused.append(f"{nm}（{where}）— 全仓都没有调用点")
+    return dead, unused
+
+
 def _check_py_exports(m: Module, root: Path) -> Check:
-    """Python 导出（模块级 def/class）在测试里零引用 ⇒ 点名。"""
+    """Python 导出（模块级 def/class）在测试里零引用 ⇒ 点名。
+
+    **两种"没引用"分开报**（2026-12-20）：被别处调用但没测 ⇒ 补测试；
+    全仓没人用 ⇒ 删掉。
+    """
     exports = python_exports(m)
     if not exports:
         return Check("uncovered-exports", "导出的逻辑都有测试", "skipped",
@@ -3866,19 +4072,49 @@ def _check_py_exports(m: Module, root: Path) -> Check:
         return Check("uncovered-exports", "导出的逻辑都有测试", "skipped",
                      "没找到 Python 测试文件（test/ 或 tests/ 下没有 test_*.py）",
                      evidence_kind="untested")
-    zero = [k for k in exports if not re.search(r"\b" + re.escape(k) + r"\b",
-                                                 test_text)]
-    if zero:
+    # 全仓非测试源码（排除模块自身）⇒ 分辨「没人用」与「被用但没测」
+    own = {str(p.relative_to(root)) for p in m.sources}
+    prod_text = ""
+    for p in _walk(root, {".py"}):
+        rel = str(p.relative_to(root))
+        if rel in own:
+            continue
+        if re.search(r"(^|/)(test_[^/]+|[^/]+_test)\.py$", rel):
+            continue
+        try:
+            prod_text += p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    dead, unused = _classify_uncovered_exports(exports, test_text, prod_text)
+    if dead or unused:
+        parts = []
+        if dead:
+            parts.append(f"{len(dead)} 个导出被别处调用但没有测试")
+        if unused:
+            parts.append(f"{len(unused)} 个导出全仓没有调用点")
         return Check("uncovered-exports", "导出的逻辑都有测试", "fail",
-                     f"{len(zero)}/{len(exports)} 个公开 def/class 在测试里零引用",
-                     [f"{k}（{exports[k]}）" for k in sorted(zero)[:10]],
-                     "要么补测试，要么这个函数没人用（删掉）")
+                     "；".join(parts), (dead[:8] + unused[:8]),
+                     "被别处调用的补测试；全仓没有调用点的确认是不是公开 API，"
+                     "不是就删掉")
     return Check("uncovered-exports", "导出的逻辑都有测试", "pass",
                  f"{len(exports)} 个公开 def/class 都有测试引用")
 
 
 def check_uncovered_exports(m: Module, idx: RepoIndex) -> Check:
-    """R2 导出的运行时逻辑有没有被测到。"""
+    """R2 导出的运行时逻辑有没有被测到。
+
+    **两种"没引用"要分开**（2026-12-20 修的误报）：
+
+    | 情况 | 含义 | 该做什么 |
+    |---|---|---|
+    | 测试里零引用，**别处引用了** | 有人用，但没测 | 补测试 |
+    | 测试里零引用，**全仓都没引用** | 没人用 | 删掉（或确认是公开 API） |
+
+    原来两种混在一起报"零引用" ⇒ 读者只能猜"是没测还是没人用"。
+    实测踩到：`resolvePromptMemoryValues` 在 `chat/prompt-options.ts` 与
+    `chat/service.ts` 里被调，但**测试里没引用** ⇒ 报出来让人以为它没人用。
+    现在分开报：**"没人用"才是删的候选，"被用但没测"是补测试的候选**。
+    """
     if m.lang == "py":
         return _check_py_exports(m, m.root)
     # 只查函数/类 —— 常量（阈值、前缀、维度）本来就没人直接测
@@ -3905,13 +4141,29 @@ def check_uncovered_exports(m: Module, idx: RepoIndex) -> Check:
             test_text += t.read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
-    dead = [f"{nm}（{where}）" for nm, where in sorted(exports.items())
-            if not re.search(r"\b" + re.escape(nm) + r"\b", test_text)]
-    if dead:
+    # 全仓非测试源码：用来分辨「没人用」与「被用但没测」。
+    # **要排除模块自己的源码** —— 导出的定义处当然含它自己的名字，
+    # 不排除的话每个导出都会匹配上 ⇒ 全被判成「被用但没测」。
+    own = {str(p.relative_to(m.root)) for p in m.sources}
+    prod_text = ""
+    for rel, text in getattr(idx, "texts", ()):  # (相对路径, 源码文本)
+        if rel in own:
+            continue
+        if re.search(r"\.(test|spec)\.", rel) or rel.endswith("_test.go"):
+            continue
+        prod_text += text
+    dead, unused = _classify_uncovered_exports(exports, test_text, prod_text)
+    if dead or unused:
+        parts = []
+        if dead:
+            parts.append(f"{len(dead)} 个导出被别处调用但没有测试")
+        if unused:
+            parts.append(f"{len(unused)} 个导出全仓没有调用点")
+        ev = dead[:8] + unused[:8]
+        fix = ("被别处调用的补测试；全仓没有调用点的确认是不是公开 API，"
+               "不是就删掉")
         return Check("uncovered-exports", "导出的逻辑都有测试", "fail",
-                     f"{len(dead)}/{len(exports)} 个运行时导出在测试里零引用",
-                     dead[:10],
-                     "要么补测试，要么这个导出没人用（删掉）")
+                     "；".join(parts), ev, fix)
     return Check("uncovered-exports", "导出的逻辑都有测试", "pass",
                  f"{len(exports)} 个运行时导出都有测试引用")
 
@@ -4859,7 +5111,9 @@ def check_invariant_coverage(m: Module, plan_path: str | None) -> Check:
     if detect_plan_format(plan) != PLAN_FORMAT_V2:
         return Check("invariant-coverage", "不变式有判定点", "skipped",
                      "旧的模块级维度表没有判定点列 ⇒ 这条判据判不了"
-                     "（先跑 req_plan.py upgrade）",
+                     "（把「核心逻辑细节」表改成判定点粒度：加 DP ID / 判定点 / "
+                     "归属的不变式 / 落点 / 豁免理由 五列 —— "
+                     "readiness.py 会把机器推导出的判定点列在报告里）",
                      evidence_kind="untested")
     counts: dict[str, int] = {}
     for row in parse_detail_rows(plan):
@@ -5597,11 +5851,6 @@ def run_readiness(args) -> int:
         print(f"  {cmp_note}")
         print()
 
-    selfcheck_failed = False
-    if getattr(args, "self_check", False):
-        selfcheck_failed = _selfcheck_section(
-            m.path, root, with_deps=getattr(args, "self_check_deps", False))
-
     print("── 本工具不判定 " + "─" * 32)
     print("  " + " · ".join(NOT_JUDGED))
     print("  上面只是测试就绪度的实测结果；「能不能交付」仍要人判断。")
@@ -5652,49 +5901,8 @@ def run_readiness(args) -> int:
         print(f"  ○ {c.title}：{c.detail}")
     if only_static:
         print("  （没有一条实测判据通过 —— 静态信号不足以支撑任何肯定结论）")
-    if selfcheck_failed:
-        print("反向验证未通过 —— 这是**工具自检**失败（判据抓不住注入的缺陷），"
-              "与模块判定无关。")
     print("退出码 1 = 有阻塞项，或关键判据（测试是否绿）没测到")
-    if selfcheck_failed:
-        return 1
     return 1 if (fails or key_untested) else 0
-
-
-def _selfcheck_section(module: str, root: Path,
-                       with_deps: bool = False) -> bool:
-    """反向验证：注入一个已知缺陷，证明判据会翻红。
-
-    一个只输出绿色的判定工具，用户只能相信它的绿 —— 这里让工具证明自己会失败。
-    失败返回 True（当作退出码 1 的理由）。
-    """
-    print("── 反向验证 " + "─" * 34)
-    try:
-        import selfcheck
-    except ImportError:
-        print("  selfcheck 模块不可用（没跟 scripts/ 放在一起）")
-        return True
-    try:
-        res = selfcheck.run_selfcheck(module, str(root), with_deps=with_deps)
-    except Exception as e:                       # 自检失败不该把整份报告带崩
-        print(f"  自检跑不起来：{e}")
-        return True
-    for f in res.get("faults") or []:
-        mark = "✔" if f.get("flipped") else "✗"
-        print(f"  {mark} [{f.get('kind')}] {f.get('target')}")
-        b, a = f.get("before") or {}, f.get("after") or {}
-        if b.get("id") or b.get("key"):
-            bid = b.get("id") or b.get("key")
-            print(f"      {bid}：{b.get('status')} → {a.get('status')}")
-        for label, side in (("前", b), ("后", a)):
-            if side.get("detail"):
-                print(f"      {label}：{side['detail']}")
-        if f.get("note"):
-            print(f"      说明：{f['note']}")
-    print(f"  结论：{res.get('verdict')}")
-    if res.get("reason"):
-        print(f"  依据：{res['reason']}")
-    return res.get("verdict") != "反向验证通过"
 
 
 def _parse_csv_pairs(items: list[str]) -> list[tuple[str, str]]:
@@ -5761,12 +5969,6 @@ def main(argv: list[str]) -> int:
                     help="租户列名（CSV 里定位租户的那一列）")
     ap.add_argument("--dry-run", action="store_true",
                     help="只列出候选脚本与将执行的命令，然后退出（不执行）")
-    ap.add_argument("--self-check", action="store_true",
-                    help="反向验证：往副本里注入一个已知缺陷，证明判据会翻红"
-                         "（只作用于临时副本，不改你的仓库）")
-    ap.add_argument("--self-check-deps", action="store_true",
-                    help="配合 --self-check：把 node_modules / .venv 软链进副本，"
-                         "让副本能真跑测试（这样才验得到实测类判据）")
     ap.add_argument("--mutation-check", action="store_true",
                     help="测试强度：把源码改坏，看测试会不会红（变异测试的轻量版）"
                          "—— 要复制工作区并多次跑测试，很贵，默认不跑")

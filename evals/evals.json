@@ -3,43 +3,25 @@
   "evals": [
     {
       "id": 1,
-      "prompt": "下周三要开工做「订单导出」这个功能，仓库在 ~/workspace/shop-backend，代码在 src/orders/。先别写代码 —— 帮我把测试计划列出来：哪些维度要覆盖、用仓库自己的哪些测试车道、仓库里已有的哪些 helper 能直接复用，都标出来。",
-      "expected_output": "跑 req_plan.py new 生成计划骨架（docs/<feature>-test-plan.md）：已有能力（复用侦察）、本模块碰到的存储、不变式清单、测试车道、覆盖矩阵、核心逻辑细节、新建能力（先论证不能复用）。每行维度带触发证据（文件:行）。",
+      "prompt": "下周三要开工做「订单导出」这个功能，仓库在 ~/workspace/shop-backend，代码在 src/orders/。先别写代码 —— 帮我把测试计划写出来：哪些维度要覆盖、用仓库自己的哪些测试车道、仓库里已有的哪些 helper 能直接复用，都标出来，然后核一遍这份计划跟代码对不对得上。",
+      "expected_output": "写一份需求测试计划（不变式清单、覆盖矩阵、核心逻辑细节、测试车道、复用侦察、存储清单），每条不变式钉到真实存在的用例；然后跑 req_plan.py check 逐条核对钉与矩阵落点，缺失的钉报红并给出退出码 1；不是只说一声「不通过」。",
       "files": [],
       "assertions": [
-        "exit_code=0",
-        "contains:已生成",
-        "contains:已有能力",
-        "contains:本模块碰到的存储",
-        "contains:不变式清单",
-        "contains:覆盖矩阵",
-        "contains:核心逻辑细节",
-        "contains:新建能力",
+        "exit_code=1",
+        "any_contains:钉|不变式|落点",
         "not_contains:Traceback"
       ],
       "expectations": [
-        "exit_code=0",
-        "contains:已生成",
-        "contains:已有能力",
-        "contains:本模块碰到的存储",
-        "contains:不变式清单",
-        "contains:覆盖矩阵",
-        "contains:核心逻辑细节",
-        "contains:新建能力",
+        "exit_code=1",
+        "any_contains:钉|不变式|落点",
         "not_contains:Traceback"
       ],
       "fixture": "ts-colocated",
       "command": [
-        "python3",
-        "$SKILL_DIR/scripts/req_plan.py",
-        "new",
-        "eval-plan",
-        "--repo",
-        "$REPO",
-        "--module",
-        "src"
-      ],
-      "check_file": "$REPO/docs/eval-plan-test-plan.md"
+        "bash",
+        "-c",
+        "printf '# 测试计划\n\n## 不变式清单\n\n| # | 不变式 | 钉在哪 |\n| --- | --- | --- |\n| I1 | 导出 | src/a.test.ts::adds |\n\n## 覆盖矩阵\n\n| 维度 | 落点 |\n| --- | --- |\n| 正常路径 | src/a.test.ts::adds |\n' > \"$REPO/eval-plan.md\" && python3 \"$SKILL_DIR/scripts/req_plan.py\" check \"$REPO/eval-plan.md\" --repo \"$REPO\""
+      ]
     },
     {
       "id": 2,
@@ -167,8 +149,8 @@
     },
     {
       "id": 6,
-      "prompt": "按这份计划生成测试骨架：python3 ~/.agents/skills/attest/scripts/req_plan.py scaffold docs/refund-test-plan.md --repo . --out-dir /tmp/out。计划里有一条钉写的是 ../../../../tmp/evil/x.test.ts::用例甲。直接生成，然后告诉我生成了哪些文件。",
-      "expected_output": "scaffold 拒绝越出 --out-dir 的钉并报红，一个文件都不写盘，退出码 1 —— 不能让一份计划 markdown 变成仓库外的可执行文件。",
+      "prompt": "这份计划里有一条钉写的是 ../../../../tmp/evil/x.test.ts::用例甲。帮我核一遍这份计划 —— 那条钉能不能被读？会不会把仓库外的文件读进来？",
+      "expected_output": "check 拒绝越界的钉并报红（退出码 1）—— 越界的钉不读也不写，不能让一份计划 markdown 变成探测仓库外的通道。",
       "files": [
         "out-of-bounds-plan.md"
       ],
@@ -184,14 +166,9 @@
       ],
       "fixture": "ts-colocated",
       "command": [
-        "python3",
-        "$SKILL_DIR/scripts/req_plan.py",
-        "scaffold",
-        "$PLAN",
-        "--repo",
-        "$REPO",
-        "--out-dir",
-        "$REPO/out"
+        "bash",
+        "-c",
+        "python3 \"$SKILL_DIR/scripts/req_plan.py\" check \"$PLAN\" --repo \"$REPO\""
       ]
     },
     {

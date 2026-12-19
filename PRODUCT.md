@@ -45,12 +45,14 @@ a fixed list of what the tool refuses to judge.
 
 ## Operating Context
 
-- **Surfaces:** a CLI (`readiness.py`, `req_plan.py`), an agent skill
-  (`skills/attest/SKILL.md` — the contract), a GitHub Action
-  (`action.yml`), a GitHub README (the landing page, English by default with a
-  Chinese counterpart), and per-command docs.
+- **Surfaces:** a CLI (`readiness.py`, `req_plan.py check`), an agent skill
+  (`skills/attest/SKILL.md` — the contract), a criteria specification
+  (`references/criteria-spec.md` — the language-neutral definition), a GitHub
+  Action (`action.yml`), a GitHub README (the landing page, English by default
+  with a Chinese counterpart), and per-command docs.
 - **Distribution:** `npx skills add mcgrapeng/attest` (skills.sh index and the
-  skills CLI), GitHub releases with a version tag.
+  skills CLI), GitHub releases with a version tag. Two slash commands:
+  `/attest-check` and `/attest-readiness`.
 - **Runtime:** Python 3.11+, no third-party dependencies; the target
   repository's own toolchain does the actual test and coverage work.
 - **Language of the tool's output:** Chinese — criterion names and the verdict
@@ -58,6 +60,20 @@ a fixed list of what the tool refuses to judge.
 
 ## Capabilities and Constraints
 
+- **Two commands and no generators.** attest checks; it does not write. The plan
+  and the tests belong to whoever read the requirement — that is the agent, or
+  you. What only a machine can do is confirm that a pin points at a test case
+  that exists, and that a criterion was measured rather than assumed.
+- **Zero write outlets in the production code.** The generators (`new`,
+  `upgrade`, `assign`, `scaffold`, `reconcile`, `baseline`) are gone; the write
+  surface was where the two real security bugs lived (a path traversal and a
+  code injection, both in `scaffold`).
+- **The 25 criteria are published as a language-neutral specification**
+  (`references/criteria-spec.md`): each criterion has an id, an evidence
+  class, a measurement method, the conditions under which it must be reported
+  as *not measured*, and whether it blocks. The ids and evidence classes are
+  the contract; the names are not. The Python implementation is the reference
+  implementation, not the definition.
 - 25 criteria, each of them measured, a static signal, not measured, or
   explicitly not judged. A static signal can never support a pass on its own.
 - The threshold belongs to the repository: the repo's own coverage gate is

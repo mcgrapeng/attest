@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/license-MIT-0B0E13?style=flat-square&labelColor=0B0E13" alt="MIT" />
   <img src="https://img.shields.io/badge/python-3.11%2B-326CE5?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/dependencies-none-326CE5?style=flat-square" alt="Zero third-party dependencies" />
-  <img src="https://img.shields.io/badge/tests-59%2F59-4ACF7B?style=flat-square" alt="59 / 59 regression suites" />
+  <img src="https://img.shields.io/badge/tests-50%2F50-4ACF7B?style=flat-square" alt="46 / 46 regression suites" />
   <img src="https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg" alt="CI" />
   <img src="https://img.shields.io/github/v/tag/mcgrapeng/attest?label=tag&color=0F766E" alt="Latest tag" />
 </p>
@@ -119,11 +119,11 @@ decision stays with whoever owns it. The name avoids *verify*, *certify* and
 - **A pin has to kill the defect** — a pin that only *exists* proves nothing; attest breaks the source at the pinned point and runs the pinned case.
 - **Cross-store reconciliation** — runs *your* reconciliation script and judges the drift per tenant kind. Production drift blocks; test-tenant drift does not.
 - **Fault lane** — injects one declared fault at a time into your own aggregate test command and compares against a no-injection baseline.
-- **Reverse verification** — injects a known defect into a copy and checks the criteria go red. A tool that only prints green is worth believing only after you have seen it fail.
+- **Reverse verification** — five golden fixtures inject a known defect each and assert the criteria go red. A tool that only prints green is worth believing only after you have seen it fail.
 
 **Built for daily use**
 
-- **Nine slash commands** — `/attest-check`, `/attest-readiness`, `/attest-full`, `/attest-compare`, `/attest-new`, `/attest-plan`, `/attest-scaffold`, `/attest-drift`, `/attest-verify`. [Quick start](#slash-commands).
+- **Two slash commands** — `/attest-check` and `/attest-readiness`. [Quick start](#slash-commands).
 - **One second for the default run.** The expensive switches cost about one second more, not a coffee break.
 - **Zero third-party dependencies** — Python 3.11+ and nothing else. It drives your toolchain instead of installing one.
 - **No telemetry, no account, no service.** It runs on your machine.
@@ -150,7 +150,7 @@ python3 install.py
 ```
 
 The installer symlinks the skill into `~/.agents/skills/attest` and the agent
-directories, and links the nine slash commands into each agent's command
+directories, and links the two slash commands into each agent's command
 directory. Python 3.11+ and nothing else: the tool has **no third-party
 dependencies**, and it drives your repository's own toolchain (node, pytest, …)
 rather than installing one of its own.
@@ -162,24 +162,16 @@ skills CLI, use `.agents/skills/attest/scripts/readiness.py`.
 
 ## Slash commands
 
-`install.py` links nine commands into every agent's command directory — the
-same nine files, four destinations.
+`install.py` links two commands into every agent's command directory — the same
+two files, four destinations.
 
 | Command | What it does | Cost |
 | --- | --- | --- |
 | `/attest-check <plan>` | Checks every pin in the plan — file exists, case exists, dimension answered | ~0.1s |
 | `/attest-readiness <module>` | The readiness verdict: 25 criteria, each with evidence or the reason it could not be measured | ~1s |
-| `/attest-full <module>` | The same, with reproducibility, mutation strength and the fault lane switched on | ~2.5s |
-| `/attest-compare <module>` | Compares against the last snapshot: what got better, worse, newly surfaced, or lost its signal | ~1s |
-| `/attest-new <feature>` | Generates a plan skeleton: storage inventory, existing helpers, test lanes, decision points | ~1s |
-| `/attest-plan <feature>` | The whole plan chain: skeleton → invariants → decision points → scaffold → check | minutes |
-| `/attest-scaffold <plan>` | Generates the test skeleton from the plan (assertions left as TODO) | ~1s |
-| `/attest-drift <plan>` | Cross-store reconciliation: generates the script, or runs the one you have | seconds |
-| `/attest-verify <module>` | Reverse verification: injects a known defect and checks the criteria go red | minutes |
 
 **The daily loop is two commands.** `/attest-check` after you touch the plan,
-`/attest-full` before you push — and `/attest-compare` when you want to know
-whether the last change actually helped.
+`/attest-readiness` before you push.
 
 ```bash
 # ~2.5 seconds, 25 criteria, twelve of them measured
@@ -188,6 +180,20 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 ```
 **`--repeat 3` and `--mutation-check` are almost free** — one extra second buys
 ten measured criteria that are otherwise *not measured* on every single run.
+
+### It checks, it does not generate
+
+Since v2.0 attest has **two commands and no generators**. The plan and the
+tests are written by the agent or by you — it has read the requirement and
+knows what the expected values are. What only a machine can do is check that
+the pins point at test cases that actually exist, and that the criteria are
+measured rather than assumed.
+
+That split is why the generators went away: `new`, `upgrade`, `assign`,
+`scaffold`, `reconcile` and `baseline` all wrote files, and the write surface
+is where the two real security bugs lived (a path traversal and a code
+injection, both in `scaffold`). **The production code now has zero write
+outlets.**
 
 ### In CI
 
@@ -204,7 +210,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v0.1.41
+      - uses: mcgrapeng/attest@v2.0.0
         with:
           module: src/auth
 ```
@@ -279,8 +285,9 @@ party and derived by the other, so a gap on either side is named in the report.
 | Cross-store data drift | — | — | — | — | — | **yes** |
 | Injects faults into your own suite | — | — | — | — | — | **yes** |
 | Verdict instead of evidence | — | partly | yes | — | — | **never** |
-| Writes into your repository | no | no | yes | yes | yes | **no** |
+| Writes into your repository | no | no | yes | yes | yes | **never** |
 | Third-party dependencies | varies | varies | varies | huge | varies | **none** |
+| Criteria published as a language-neutral spec | no | no | no | no | no | **yes** |
 
 attest does not replace your coverage dashboard — it reads it, and drives your
 own gate. It does not replace your linter; the checks a linter does better
@@ -294,6 +301,19 @@ of the requirement. Requirement understanding, product behaviour, performance,
 security, availability, operational readiness, concurrency correctness and
 behaviour at scale are out of scope by design: the report lists all eight every
 time and asks who owns each one.
+
+### The criteria are a spec, not a script
+
+The 25 criteria are published as a **language-neutral specification**:
+[references/criteria-spec.md](skills/attest/references/criteria-spec.md) gives
+each one an id, an evidence class, the measurement method, the conditions under
+which it must be reported as *not measured*, and whether it blocks. The ids and
+the evidence classes are the contract; the names are not.
+
+That means a Rust team, a Go team or a Java team can check the same criteria
+without switching to Python: they implement the measurements, and the reports
+line up. The Python implementation here is the reference implementation, not the
+definition.
 
 ## The report
 
@@ -376,15 +396,16 @@ than buried in a document:
   concurrency correctness, behaviour at scale. The report lists all eight every
   time. The plan asks who owns each one, and the delivery preconditions section
   names the ones nobody has claimed.
-- **It does not write assertions.** `scaffold` writes the structure and the case
-  names in your conventions; the expected values belong to whoever read the
-  requirement.
-- **It generates reconciliation and baseline scripts as templates.** The table and
+- **It does not write the plan or the tests.** The plan and the tests are written
+  by the agent or by you — it has read the requirement, so it knows the expected
+  values. What attest does is the part only a machine can do: check that a pin
+  points at a test case that really exists.
+- **The reconciliation and baseline scripts are yours to write.** The table and
   collection names come from the plan, but the comparison logic is yours to wire.
-  A template with unfilled slots refuses to run rather than reporting "no drift".
+  A script with unfilled slots refuses to run rather than reporting "no drift".
 - **The decision-point criteria judge hard only on a decision-point-granularity
-  plan** (`req_plan.py upgrade`) with an L3 derivation. On an older plan they
-  warn instead of failing, and say so.
+  plan** with an L3 derivation. On an older plan they warn instead of failing,
+  and say so.
 - **The mutation-based checks only run when you ask.** `--mutation-check` and
   `--discriminating auto|quick|full` copy your code and break it on purpose, which
   is worth the time only when you want the proof.
@@ -419,11 +440,30 @@ than buried in a document:
 
 ## Status
 
-**Actively developed. Released as `v0.1.41`.** The criteria and the skill
+**Actively developed. Released as `v2.0.0`.** The criteria and the skill
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
-Every number in this repository comes from a command you can re-run: **59 / 59** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
+Every number in this repository comes from a command you can re-run: **50 / 50** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
+
+### v2.0: the tool shrank, the spec grew
+
+v2.0 removed every generator — `new`, `upgrade`, `assign`, `scaffold`,
+`reconcile`, `baseline` — and the reverse-verification switch. attest now has
+**two commands** and **zero write outlets** in its production code.
+
+The reason is the split between what an agent is good at and what only a
+machine can do. An agent has read the requirement, so it knows the expected
+values and can write the plan and the tests. What no agent can do reliably is
+confirm that the pin in the plan points at a test case that exists — and
+every generator kept a write surface alive, which is where the two real
+security bugs lived (a path traversal and a code injection, both in
+`scaffold`).
+
+In exchange, the criteria are now published as a **language-neutral
+specification** ([references/criteria-spec.md](skills/attest/references/criteria-spec.md)),
+so the same 25 criteria can be implemented in Rust, Go or Java and compared
+line by line.
 
 Known gaps, in full: [CHANGELOG.md](CHANGELOG.md). The three that
 matter most:
@@ -431,7 +471,8 @@ matter most:
 - The readiness checker implements **TS/JS and Python**. Rust and Go are read by
   the plan generator and stop there — on a Rust or Go module the readiness
   checker exits with code 2 and says so, rather than reporting on a module it
-  cannot see.
+  cannot see. The criteria spec is language-neutral precisely so this can be
+  fixed by writing a measurement, not by porting the tool.
 - pytest's output is not a shape attest can parse, so Python's real-backend itest
   lane stays *not measured* instead of becoming a verdict.
 - The mutation engine has seven operators and touches comparison operators and
@@ -464,23 +505,21 @@ the tests, it says so instead of guessing.
 
 Either a measured criterion is below the bar, or a key criterion could not be
 measured at all. The GitHub Action does not fail the job on it by default
-(`strict: false`); with `strict: true` it does. In `--self-check` mode a third
-case exists: the reverse verification failing is about the tool, not your
-module, and attest says so in its own words.
+(`strict: false`); with `strict: true` it does.
 
 </details>
 
 <details>
 <summary><b>Does attest write to my repository?</b></summary>
 
-It reads your repository and runs your scripts. The plan commands write **the plan
-file** — `new` creates it, `upgrade` and `assign --apply` rewrite it —
-`req_plan.py scaffold` writes test files under `--out-dir` (which defaults to the
-repository root), and `baseline` and `reconcile` write comparison scripts to `--out`
-(which defaults to `scripts/`). `--self-check` and `--mutation-check` copy your code
-into a temporary directory first, and `--fault-lane` copies its injection patch into
-a temporary directory and deletes it when the lane finishes — none of the three
-writes into your repository.
+It reads your repository and runs your scripts, and it **does not write into
+your repository**. Since v2.0 the production code has **zero write outlets** —
+`req_plan.py` is down to a read-only `check`.
+
+`--mutation-check` copies your code into a temporary directory first, and
+`--fault-lane` copies its injection patch into a temporary directory and deletes
+it when the lane finishes — neither writes into your repository. Everything that
+touches a file at runtime happens in a temporary directory.
 
 One more, and only when you ask for it: `--snapshot` writes a snapshot of this
 run to `.attest/<module>.json` so the next run can compare against it. Nothing
@@ -501,11 +540,12 @@ coverage itself as a fallback.
 <summary><b>Can it fill the plan for me?</b></summary>
 
 The three columns of a decision-point plan are a judgment call, and attest does
-not make it for you. But `req_plan.py assign` makes it fillable in batches: it
-hands out the open decision points as a JSONL worklist, and writes the answers
-back after checking each one — an invariant that is not in the plan, a waiver
-that says nothing, or a pin to a case that does not exist is rejected and left
-for a human.
+not make it for you — it only checks: an invariant that is not in the plan, a
+waiver that says nothing, or a pin to a case that does not exist all get named.
+
+Since v2.0 there is no batch-filling command (`assign` is gone). Writing and
+filling belong to the agent, which has read the requirement and knows which
+invariant each decision point belongs to. What attest keeps is the **check**.
 
 </details>
 

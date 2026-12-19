@@ -33,9 +33,8 @@ Every change has to pass all of them. They are the same commands CI runs:
 for t in skills/attest/scripts/test_*.py; do python3 "$t"; done   # regression suite
 bash fixtures/run_fixtures.sh                        # golden fixtures
 python3 evals/run_evals.py                           # behaviour evals
-bash .github/check-skillspector.sh                   # security scan
+bash .github/check-skillspector.sh                   # security scan (takes ~5 min)
 python3 skills/attest/scripts/check_env_inheritance.py             # environment containment
-python3 skills/attest/scripts/selfcheck.py src --repo fixtures/ts-colocated   # reverse verification
 python3 skills/attest/scripts/test_readme_sync.py                  # README consistency
 python3 package.py --check                          # packaging smoke
 ```
@@ -45,6 +44,10 @@ Chinese READMEs have the same sections, that the numbers quoted in both match
 the repository, that every path they mention exists, and that the sample
 report is the tool's verbatim output. If you change a criterion count or a
 command, run it before you commit.
+
+The security scan is **not** part of that test by default — it takes four to
+five minutes, and CI already runs it as a separate job. Run it explicitly with
+`ATTEST_SCAN=1 python3 skills/attest/scripts/test_readme_sync.py`.
 
 ### Optional: the skill contract's own score
 

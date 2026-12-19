@@ -152,7 +152,8 @@ check() {
 check ts-colocated src 0 have_node <<'EOF'
 +单测 1 个
 +导出的逻辑都有测试
--零引用
+-被别处调用，但没有测试引用
+-全仓都没有调用点
 +没有失败用例
 EOF
 
@@ -166,7 +167,8 @@ check python-repo src 0 have_pytest_cov <<'EOF'
 -0 个导出符号都有多个调用点
 -没有可分析的导出符号
 +导出的逻辑都有测试
--零引用
+-被别处调用，但没有测试引用
+-全仓都没有调用点
 EOF
 
 check rust-repo src 2 true <<'EOF'

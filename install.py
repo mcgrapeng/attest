@@ -14,7 +14,7 @@ Windows 上 `os.symlink` 可能需要管理员/开发者模式 —— 失败时�
     ~/.codex/skills/attest           → 指向上面那个
     ~/.config/opencode/skills/attest → 指向上面那个
 
-斜杠命令（`/attest-check` `/attest-readiness` …）跟着 skill 一起装：
+斜杠命令（`/attest-check` `/attest-readiness`）跟着 skill 一起装：
     ~/.claude/commands/attest-*.md      → 软链到 skill 的 commands/ 目录
     ~/.codex/prompts/attest-*.md        → 同上
     ~/.config/opencode/command/attest-*.md → 同上
@@ -109,7 +109,7 @@ def install() -> int:
             link_file(d / c.name, c)
     if cmds:
         print(f"  {len(cmds)} 个命令 → {len(COMMAND_DIRS)} 个目录")
-        print("  用法：/attest-check · /attest-readiness · /attest-full …")
+        print("  用法：/attest-check · /attest-readiness")
 
     script = PRIMARY / "scripts" / "readiness.py"
     if not script.is_file():

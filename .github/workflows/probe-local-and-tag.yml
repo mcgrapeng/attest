@@ -1,4 +1,4 @@
-name: probe tag ref 4
+name: local and tag coexist
 
 on:
   workflow_dispatch:

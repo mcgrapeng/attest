@@ -88,28 +88,36 @@ jobs:
           #
           # checkout 时带上 `ref: v2.0.0` ⇒ HEAD 就是那个 tag 指向的 commit
           # ⇒ 跑的代码就是**发布出去的那份**。
-          echo "GITHUB_ACTION_PATH=$GITHUB_ACTION_PATH"
+          # **用 `$GITHUB_WORKSPACE`，不是 `$GITHUB_ACTION_PATH`** ——
+          # 后者在 workflow 的普通 `run:` step 里是**空的**（实测
+          # `GITHUB_ACTION_PATH=`），它只在 composite action **内部**有效。
+          # 空路径会让 `git -C ""` 落回当前目录，**碰巧**是对的 ⇒ 更迷惑。
+          #
+          # 为什么是工作区而不是独立的 tag 检出目录：GitHub 把「同仓库的
+          # action 引用」当作当前仓库的 action 处理（实测
+          # GITHUB_WORKSPACE = /home/runner/work/attest/attest）⇒ 跑的代码
+          # 来自**这个 checkout**。所以 checkout 必须检出 tag 指向的 commit。
           echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
-          echo "--- action 目录内容 ---"
-          ls -la "$GITHUB_ACTION_PATH" 2>&1 | head -15
+          echo "--- 工作区内容 ---"
+          ls -la "$GITHUB_WORKSPACE" 2>&1 | head -12
           echo "--- references 子目录 ---"
-          ls -la "$GITHUB_ACTION_PATH/skills/attest/references/" 2>&1 | head -12
-          HEAD_SHA="$(git -C "$GITHUB_ACTION_PATH" rev-parse HEAD 2>/dev/null || echo '')"
-          TAG_SHA="$(git -C "$GITHUB_ACTION_PATH" rev-parse 'v2.0.0^{commit}' 2>/dev/null || echo '')"
+          ls -la "$GITHUB_WORKSPACE/skills/attest/references/" 2>&1 | head -12
+          HEAD_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || echo '')"
+          TAG_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse 'v2.0.0^{commit}' 2>/dev/null || echo '')"
           echo "HEAD=$HEAD_SHA  v2.0.0=$TAG_SHA"
           if [ -z "$HEAD_SHA" ] || [ "$HEAD_SHA" != "$TAG_SHA" ]; then
             echo "::error::跑的代码不是 v2.0.0 指向的 commit（HEAD=$HEAD_SHA）"
             exit 1
           fi
           # 再确认这份代码确实是 v2.0.0 的形态（v0.1.x 没有判据规范文件）
-          SPEC="$GITHUB_ACTION_PATH/skills/attest/references/criteria-spec.md"
+          SPEC="$GITHUB_WORKSPACE/skills/attest/references/criteria-spec.md"
           if [ ! -f "$SPEC" ]; then
             echo "::error::tag 里没有 criteria-spec.md ⇒ 不是 v2.0.0 的代码"
             exit 1
           fi
           # v2.0.0 的 req_plan.py 只剩 check（v0.1.x 还有 new/scaffold/upgrade）
           if grep -qE 'add_parser\("(new|scaffold|upgrade)"' \
-               "$GITHUB_ACTION_PATH/skills/attest/scripts/req_plan.py"; then
+               "$GITHUB_WORKSPACE/skills/attest/scripts/req_plan.py"; then
             echo "::error::tag 里的 req_plan.py 还有生成器子命令 ⇒ 不是 v2.0.0"
             exit 1
           fi

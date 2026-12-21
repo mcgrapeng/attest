@@ -209,11 +209,91 @@ TS 侧没有 ⇒ 两边口径不一致。
 （高危 error-path 判定点的落点用例名里带了模板串 `${request.method}`）。
 回归：`skills/attest/scripts/test_req_plan_dp_scope.py`。
 
+### 又修了三个误报（Thinkback 与 Culprit 上实跑逼出来的）
+
+上一批修复跑的是 lumen（TypeScript）。这次换两个 Python 仓跑，暴露出另一批问题 ——
+**误报只在真实仓库上跑才暴露**，这一轮又抓出三个。
+
+**误报 1：变异测试产物目录被当成源码。**
+
+「没有重复造轮子」那条判据会扫「别处有没有同名实现」。而 `mutmut` 这类工具
+会在仓库里留下 `mutants/` 目录（每个变异体是源码的完整副本，带 `.meta` / `.spans`
+标记文件）。实测在 Thinkback 上报「**37 个符号在别处有同名实现**」—— 那 37 个
+全在 `mutants/` 里。
+
+**修法**：扫描目录排除 `mutants` / `variants` / `mutation`。
+
+**误报 2：roadmap 表格被读成不变式清单。**
+
+计划解析器在**认不出表头**时会用「当前节」兜底把表归到不变式节。Thinkback 的
+设计文档里有一张「未落地（下一个阶段）」的 roadmap 表（列是「决策 / 根因 /
+事项」），于是被读成 4 条不变式 ⇒ 报「没有钉」。
+
+**修法**：认不出表头就**不归**不变式节（只有首格是编号的表才算）。
+同一份计划的检查结果：**21 个错误 → 5 个错误**，剩下的都是真问题
+（D16 没钉、覆盖矩阵缺失、确认节缺失）。
+
+**误报 3：同库同事务的 outbox 被当成「用了中间件当解法」。**
+
+判据扫全文找「中间件 / 分布式事务」这类词。Thinkback 的文档里有一句
+「原始事件与 outbox 行在同一 PostgreSQL 事务写入」—— outbox **同库同事务**
+不是外部中间件，而是这个项目既定的架构模式（§13 明写「不引入额外的队列与缓存
+依赖」）。
+
+**修法**：同库同事务语境下的 outbox 不算外部中间件（队列、MQ 仍然照报）。
+
+### Python 仓的测试车道此前完全认不出来（Culprit 实测）
+
+Culprit 是 FastAPI + SQLAlchemy + pytest。attest 在它上面**找不到任何测试车道** ⇒
+「测试全绿」永远判不了 ⇒ 整份报告最关键的那条是空的。
+
+根因有两处：
+
+| 位置 | 原来 | 问题 |
+| --- | --- | --- |
+| `find_gate_scripts` | 只找 `cov` 类目标 + 只读 `pyproject.toml` | Culprit 用 `pytest.ini`、且**没有覆盖率配置** ⇒ 找到 0 个 |
+| `aggregate_test_command` | 只认 `pyproject.toml` 里含 pytest | `pytest.ini` / `setup.cfg` / `tox.ini` 全不认 |
+
+两处口径也不一致 —— `python_test_cmd`（故障车道用）认全部四种配置。
+
+**现在**：Python 仓没有自己的覆盖率闸时，退回用 pytest 本身当车道；四种配置
+都认。
+
+配套还修了四处（都是这一步连带暴露的）：
+
+- **Python 覆盖率跑全仓测试** ⇒ 大仓跑不完（Culprit 113 个测试文件 ≈ 50 分钟）
+  ⇒ 改成优先跑模块自己的测试（11 个）⇒ **48 秒跑完**；
+- **只跑模块测试时仓库的 `fail_under` 会误触发**（全局阈值不适用于部分运行）
+  ⇒ 加 `--cov-fail-under=0`，模块级覆盖率不适用全仓阈值；
+- **`--cov=` 指向子包**（`app/infrastructure`）⇒ 只覆盖一个子包 ⇒ 改成找**顶层**包；
+- **`tests/integration/` 混进单元测试** ⇒ 那些要起真服务，跑不完 ⇒ 归到真后端车道
+  （要 `--include-itest` 才跑），跟 TS 的 `.itest.` 同一口径。
+
+顺带修了**测试归属**：token 里混进了顶层包名（`app`）⇒ 提到 "app" 的测试文件
+全被算到这个模块头上（Culprit 实测多算了 20 多个别的模块的测试）⇒ token 只用
+模块自己的那层（`auth`）。
+
+### 一个只在 macOS 出现的真 bug（CI 一直是绿的）
+
+macOS 沙箱执行一个不存在的可执行文件抛 **`PermissionError`**（Linux 抛
+`FileNotFoundError`）。attest 的 4 处 `subprocess.run` 只接住了后者 ⇒ 遇到
+「项目的测试命令跑不起来」时**以 traceback 结束**，而不是优雅退出。
+
+Linux CI 抛的是 `FileNotFoundError` ⇒ 被接住 ⇒ **CI 全绿**，只有 macOS 上炸。
+
+现在 4 处都接住 `PermissionError` / `OSError`，报告如实写「找到测试文件但这次
+一个都没跑起来」。
+
+回归：`skills/attest/scripts/test_thinkback_false_positives.py`（18 条）。
+
 ### 已知遗留
 - 判据规范语言中立，但**参考实现只覆盖 TS/JS 与 Python**（Rust / Go 仍退出码 2）。
 - 现有计划文件若用了被删命令生成的格式（`new` 的模板、`scaffold` 的骨架），
   需要人工改成新格式 —— `check` 认的是「不变式清单 / 覆盖矩阵 / 核心逻辑细节 /
   数据一致性 / 故障策略」这几节，与生成器无关。
+- **注册式 API 可能被误报成「没有测试引用」**：导出按名字匹配引用，
+  而「注册钩子」的函数（如 `on_evict`）通常只被调用方注册、测试测的是它的
+  **效果**而不是它的名字 ⇒ 测试文件里不会出现这个名字。要修得做调用图分析。
 
 
 ## [0.1.41] - 2026-12-16

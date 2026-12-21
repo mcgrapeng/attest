@@ -88,6 +88,12 @@ jobs:
           #
           # checkout 时带上 `ref: v2.0.0` ⇒ HEAD 就是那个 tag 指向的 commit
           # ⇒ 跑的代码就是**发布出去的那份**。
+          echo "GITHUB_ACTION_PATH=$GITHUB_ACTION_PATH"
+          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
+          echo "--- action 目录内容 ---"
+          ls -la "$GITHUB_ACTION_PATH" 2>&1 | head -15
+          echo "--- references 子目录 ---"
+          ls -la "$GITHUB_ACTION_PATH/skills/attest/references/" 2>&1 | head -12
           HEAD_SHA="$(git -C "$GITHUB_ACTION_PATH" rev-parse HEAD 2>/dev/null || echo '')"
           TAG_SHA="$(git -C "$GITHUB_ACTION_PATH" rev-parse 'v2.0.0^{commit}' 2>/dev/null || echo '')"
           echo "HEAD=$HEAD_SHA  v2.0.0=$TAG_SHA"

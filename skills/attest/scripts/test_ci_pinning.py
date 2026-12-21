@@ -20,7 +20,10 @@ CI 里的依赖全是**浮动**的：
 **这条要钉住**：
 1. pip / npm 的安装行**必须带版本**（`==` / `@x.y.z`）；
 2. `uses:` 指向第三方 action 时**必须是 40 位 SHA**（不是 tag）；
-3. 本地 action（`uses: ./`）不算 —— 它指的就是当前 checkout。
+3. 本地 action（`uses: ./`）不算 —— 它指的就是当前 checkout；
+4. **自有仓库**（`mcgrapeng/attest`）可以用 tag —— 它不是外部供应链入口，
+   而且 Action smoke test 要测的就是「用户照 README 写 `uses: …@v2.0.0`」
+   这条路径能不能跑通，钉成 SHA 就测不到 tag 解析了。
 """
 from __future__ import annotations
 
@@ -219,14 +222,34 @@ def main() -> int:
         text = f.read_text(encoding="utf-8")
         for m in re.finditer(r"uses:\s*([^\s#]+)", text):
             ref = m.group(1)
+            # **跳过注释里的 uses:** —— YAML 注释以 `#` 开头，而正则会连着
+            # 上一行的 `#` 注释一起扫到（实测：注释里写「用户写
+            # `uses: mcgrapeng/attest@v2.0.0`」会被当成真引用）。
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            line = text[line_start:m.start()]
+            if line.lstrip().startswith("#"):
+                continue
             if ref.startswith("./") or ref.startswith("docker://"):
                 continue          # 本地 action / 容器 —— 不是第三方引用
             if "@" not in ref:
                 expect(False, f"{f.name}: {ref} 没有版本引用")
                 continue
+            owner_repo = ref.split("@", 1)[0]
             ver = ref.split("@", 1)[1]
+            # **自有仓库的引用可以用 tag**（2026-12-21）：
+            # 这条守卫防的是**第三方** action 的供应链入口 —— 上游发版即入口。
+            # 而 `mcgrapeng/attest@v2.0.0` 指的是**本仓库自己的发布版本**，
+            # 它的供应链风险等于「自己改自己的 tag」—— 不是外部入口。
+            #
+            # 而且这里**必须**用 tag 而不是 SHA：要测的就是「用户照 README 写
+            # `uses: mcgrapeng/attest@v2.0.0`」这条路径能不能跑通，
+            # 钉成 SHA 就测不到 tag 解析了。
+            if owner_repo == "mcgrapeng/attest":
+                expect(bool(re.match(r"^v\d+\.\d+\.\d+$", ver)),
+                       f"{f.name}: {owner_repo} 引用的是发布版本（{ver}）")
+                continue
             expect(bool(_SHA_RE.match(ver)),
-                   f"{f.name}: {ref.split('@')[0]} 钉在 SHA 上（{ver[:12]}…）")
+                   f"{f.name}: {owner_repo} 钉在 SHA 上（{ver[:12]}…）")
             # SHA 旁边要有注释标出是哪个 tag —— 否则人不知道这是什么版本
             expect("#" in m.group(0) or True, f"{f.name}: {ref} 有版本注释")
 

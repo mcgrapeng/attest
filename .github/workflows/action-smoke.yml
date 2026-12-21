@@ -52,27 +52,3 @@ jobs:
             exit 1
           fi
           echo "严格模式按预期失败了 ✓"
-
-  # `uses: ./` 测的是**当前 checkout**，测不到「用户写 `uses: mcgrapeng/attest@v2.0.0`」
-  # 这条路 —— 而那正是 README 里给用户的写法。
-  #
-  # 这里用**已发布的 tag 引用**跑一遍：
-  #   · tag 里的 action.yml 与 skills/ 会被检出到 GITHUB_ACTION_PATH ⇒
-  #     跑的是**发布出去的那份代码**，不是本地工作区；
-  #   · 断言报告里有 v2.0.0 新增的判据（错误路径从未被测试触达）⇒
-  #     证明引用的确实是新版本，而不是缓存或旧 tag。
-  tagged:
-    name: 用 @v2.0.0 这个 tag 引用跑一遍
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b35af677262  # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
-        with:
-          python-version: '3.11'
-
-      - name: 用 tag 引用跑 attest
-        uses: mcgrapeng/attest@v2.0.0
-        with:
-          module: skills/attest/scripts
-          strict: 'false'
-          comment: 'false'

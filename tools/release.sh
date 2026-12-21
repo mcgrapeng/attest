@@ -75,6 +75,9 @@ trap 'rm -f "$NOTES"' EXIT
 python3 - "$VERSION" "$NOTES" <<'PY'
 import re, sys, pathlib
 version, out = sys.argv[1], sys.argv[2]
+# CHANGELOG 里的节标题是 `## [2.0.2] - 2026-12-22` —— **不带 v**。
+# tag 名带 v（v2.0.2）。两边要对齐，否则找不到节。
+version = version[1:] if version.startswith("v") else version
 text = pathlib.Path("CHANGELOG.md").read_text()
 m = re.search(rf"## \[{re.escape(version)}\].*?(?=\n## \[|\Z)", text, re.S)
 if not m:

@@ -205,6 +205,7 @@ python3 "$SKILL_DIR/scripts/readiness.py" <模块路径> --repo <仓库根> [--p
 
 | 文件 | 什么时候看 |
 | --- | --- |
+| [quick-start.md](references/quick-start.md) | **使用卡片** —— 什么时候用、怎么用、结果怎么读（先看这个） |
 | [criteria-spec.md](references/criteria-spec.md) | **语言中立的判据规范** —— 实现判据的依据 |
 | [criteria.md](references/criteria.md) | 某条判据到底怎么测、报告怎么分层 |
 | [workflow.md](references/workflow.md) | 计划的每一节怎么写、什么写法会被判红 |

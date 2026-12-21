@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/license-MIT-0B0E13?style=flat-square&labelColor=0B0E13" alt="MIT" />
   <img src="https://img.shields.io/badge/python-3.11%2B-326CE5?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/dependencies-none-326CE5?style=flat-square" alt="零第三方依赖" />
-  <img src="https://img.shields.io/badge/tests-50%2F50-4ACF7B?style=flat-square" alt="46 / 46 回归套件" />
+  <img src="https://img.shields.io/badge/tests-51%2F51-4ACF7B?style=flat-square" alt="51 / 51 回归套件" />
 </p>
 
 [English](./README.md) · **简体中文**
@@ -387,7 +387,7 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 **在维护中，已发 `v2.0.0`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
-仓库里的每个数字都来自一条你能重跑的命令：**50 / 50** 回归套件、**13 / 13** 黄金 fixture、
+仓库里的每个数字都来自一条你能重跑的命令：**51 / 51** 回归套件、**13 / 13** 黄金 fixture、
 **9 / 9** 行为 eval、allowlist 之外 **0** 条安全发现。
 
 ### v2.0：工具瘦了，规范胖了

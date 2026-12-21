@@ -121,6 +121,10 @@ def main() -> int:
     r4 = run("src", "--repo", str(tmp))
     expect(r4.returncode in (0, 1), "命令跑完了（没崩）")
     expect("Traceback" not in r4.stderr, "没有 traceback")
+    # macOS 沙箱执行不存在的可执行文件抛 PermissionError（Linux 抛
+    # FileNotFoundError）—— 两边都得优雅退出，不能以 traceback 结束。
+    expect("跑不起来" in r4.stdout or "一个都没跑起来" in r4.stdout,
+           "说清是项目的测试命令跑不起来")
 
     print("\n模块不存在 ⇒ 明确报错")
     r5 = run("src/nope", "--repo", str(tmp))

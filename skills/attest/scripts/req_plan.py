@@ -825,7 +825,15 @@ def parse_plan(path: Path) -> Plan:
 
         # 这张表归哪一节：表头定的优先；没有表头（手写漏了表头）时用标题兜底；
         # 标题也没认出来时按行形状猜（一致性表：多列且含权威源/镜像/派生）。
+        #
+        # **标题兜底不能无条件用**（Thinkback 实测的假红）：
+        # 一份设计文档里前面出现过「不变式」字样的标题后，后面那些
+        # 认不出表头的表（roadmap 表、问题诊断表、结论表）会被全塞进
+        # inv 节 ⇒ 报出一堆「这条不变式没有钉」的假红。
+        # 兜底只在**行形状确实像不变式表**时成立（首格是不变式编号）。
         kind = table_kind or (sections[0] if sections else None)
+        if not table_kind and kind == "inv" and not _INV_ID_RE.match(cells[0]):
+            kind = None
         if kind is None and len(cells) >= 3:
             # 认不出表头时的兜底：**≥2 个特征词**才认（与 _kind_from_header 同纪律）。
             # 只命中一个词就认 ⇒ 判定点表里一句「镜像失败」就能把整行塞进一致性节
@@ -1500,14 +1508,33 @@ def _prose_lines(text: str) -> list[str]:
     return out
 
 
+# 「这是描述既有实现，不是引入外部中间件」的语境标记。
+#
+# outbox 的关键差别在**存哪儿**：同库同事务写的 outbox 行不是外部组件，
+# 它就是本库的一张表；而跨库/跨服务要消费的 outbox 才是"引入中间件"。
+# Thinkback 实测的假红：`原始事件与 outbox 行在同一 PostgreSQL 事务写入。`
+# —— 描述的是既定架构（ADR-0007 那一套），被判成「拿中间件当解法」。
+_SAME_STORE_MARKERS = (
+    "同一事务", "同一个事务", "同事务", "同一数据库", "同一个数据库",
+    "同一库", "同库", "同一 postgres", "同一张表", "本地事务",
+)
+
+# 只有这些词适用「同库豁免」：同库时它们**就是本库的一张表/一张日志**，
+# 不是外部组件。消息队列、saga、tcc 不适用 —— 哪怕同库部署也是引入组件。
+_SAME_STORE_OK_TERMS = {"outbox", "发件箱"}
+
+
 def _middleware_used(text: str) -> list[str]:
     """计划正文里真被当作解法的中间件。
 
     否定语境（"不引入消息队列"）不算 —— 那是在说避开它。
+    同库同事务的 outbox 也不算 —— 那不是外部组件（见 _SAME_STORE_MARKERS）。
     """
     out: list[str] = []
     for line in _prose_lines(text):
         low = line.lower()
+        # 整行都在说"就在本库里"⇒ 这是在描述既有实现，不是引入外部组件。
+        same_store = any(m in low for m in _SAME_STORE_MARKERS)
         for term in _MIDDLEWARE_TERMS:
             t = term.lower()
             start = 0
@@ -1519,8 +1546,9 @@ def _middleware_used(text: str) -> list[str]:
                 # 跨行看会把上一节的"不引入中间件"错配到下一行。
                 before = low[max(0, i - 10):i]
                 if not any(neg in before for neg in _NEGATION):
-                    out.append(term)
-                    break
+                    if not (same_store and term in _SAME_STORE_OK_TERMS):
+                        out.append(term)
+                        break
                 start = i + len(t)
     return out
 
@@ -1603,7 +1631,7 @@ def _check_detail_v1(plan: Plan, repo: Repo, fs: list[Finding],
             fpath = p.split(":")[0]
             if fpath in bad_pins:
                 continue      # 越界的钉已经在上面报红了，别去读它
-            if not (repo.root / fpath).exists():
+            if _resolve_pin_path(repo, fpath, plan.modules)[0] is None:
                 fs.append(Finding(
                     "error", "核心逻辑细节",
                     f"维度 {dim!r} 的落点不存在: {fpath}",
@@ -1649,7 +1677,7 @@ def _check_detail_v2(plan: Plan, repo: Repo, fs: list[Finding],
                     f"判定点 {dp_id} 不是合法的 DP ID",
                     "格式：文件#锚点#类型[#序号]（类型取 branch/boundary/error-path/…）",
                 ))
-            elif not (repo.root / key[0]).exists():
+            elif _resolve_pin_path(repo, key[0], plan.modules)[0] is None:
                 fs.append(Finding(
                     "error", "核心逻辑细节",
                     f"判定点 {dp_id} 指向的文件不存在: {key[0]}",
@@ -1716,7 +1744,7 @@ def _check_detail_v2(plan: Plan, repo: Repo, fs: list[Finding],
             for fpath, case in parse_pins(cell):
                 if fpath in bad_pins:
                     continue      # 越界的钉已经在上面报红了，别去读它
-                if not (repo.root / fpath).exists():
+                if _resolve_pin_path(repo, fpath, plan.modules)[0] is None:
                     fs.append(Finding(
                         "error", "核心逻辑细节",
                         f"{who} 的落点不存在: {fpath}",
@@ -1780,7 +1808,7 @@ def _waiver_findings(plan: Plan, repo: Repo, fs: list[Finding]) -> None:
                 "写清楚豁免了什么、为什么这个判定点不用测",
             ))
             continue
-        if not (repo.root / key[0]).exists():
+        if _resolve_pin_path(repo, key[0], plan.modules)[0] is None:
             fs.append(Finding(
                 "error", "核心逻辑细节",
                 f"豁免 {raw} 指向的文件不存在: {key[0]}",
@@ -1835,6 +1863,54 @@ def _invariant_exemption_findings(plan: Plan, fs: list[Finding]) -> None:
             ))
 
 
+#: 后缀唯一匹配时要跳过的目录（rglob 不能进这些地方）。
+SKIP_SCAN_DIRS = {"node_modules", ".git", "dist", "build", "coverage",
+                  ".next", "out", "target", ".venv", "venv",
+                  "mutants", "variants", "__pycache__", ".pytest_cache"}
+
+
+def _resolve_pin_path(repo: Repo, fpath: str,
+                      modules: list[str]) -> tuple[Path | None, str]:
+    """钉里的路径在仓库里实际对应哪个文件。
+
+    **几种基准都要试**（Thinkback 实测的假红）：
+    1. 相对**仓库根**写（`src/thinkback/domain/x.py`）—— 最常见。
+    2. 相对**模块目录**写（`domain/x.py`）—— 计划里只关心某个模块时常见。
+    3. 只写了**后缀**（`infra/replica_guard.py`，实际在 `src/thinkback/infra/`）
+       —— 计划没声明模块时只能这么写。
+
+    只按仓库根找 ⇒ 6 条真实存在的不变式被报成「钉指向的文件不存在」；
+    第 3 种要**全仓唯一匹配**才认 —— 多个同名文件时宁可不认（报红让人来看）。
+
+    返回 (实际路径, 相对仓库根的路径)；找不到返回 (None, 原路径)。
+    """
+    for base in [repo.root] + [repo.root / m for m in modules]:
+        cand = (base / fpath)
+        if cand.exists():
+            try:
+                return cand, str(cand.relative_to(repo.root))
+            except ValueError:
+                return cand, fpath
+    # 后缀唯一匹配：钉写的是模块内的相对路径，但计划没声明模块。
+    suffix = "/" + fpath.lstrip("/")
+    hits: list[Path] = []
+    for p in repo.root.rglob(fpath.lstrip("/")):
+        try:
+            rel = str(p.relative_to(repo.root))
+        except ValueError:
+            continue
+        if rel.endswith(suffix) and not any(
+            part in SKIP_SCAN_DIRS for part in p.parts
+        ):
+            hits.append(p)
+    if len(hits) == 1:
+        try:
+            return hits[0], str(hits[0].relative_to(repo.root))
+        except ValueError:
+            return hits[0], fpath
+    return None, fpath
+
+
 def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
     """计划 vs 代码实况。"""
     fs: list[Finding] = []
@@ -1885,7 +1961,8 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
         for fpath, case in pins:
             if fpath in bad_pins:
                 continue          # 越界的钉已经在上面报红了，别去读它
-            if not (repo.root / fpath).exists():
+            _resolved, rel = _resolve_pin_path(repo, fpath, plan.modules)
+            if _resolved is None:
                 fs.append(Finding(
                     "error", f"不变式 {inv_id}",
                     f"钉指向的文件不存在: {fpath}",
@@ -1895,7 +1972,7 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
             if case is None:
                 weak_inv.add(inv_id)
                 continue
-            names = test_case_names(repo.root, fpath)
+            names = test_case_names(repo.root, rel)
             if not names:
                 fs.append(Finding(
                     "error", f"不变式 {inv_id}",
@@ -1992,9 +2069,10 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
         for fpath, case in pins:
             if fpath in bad_pins:
                 continue          # 越界的钉已经在上面报红了，别去读它
-            if case is not None and (repo.root / fpath).exists():
+            _m_resolved, _m_rel = _resolve_pin_path(repo, fpath, plan.modules)
+            if case is not None and _m_resolved is not None:
                 # 用例校验不依赖 known_tests —— 与不变式那条路径保持一致
-                names = test_case_names(repo.root, fpath)
+                names = test_case_names(repo.root, _m_rel)
                 if names and not case_matches(case, names):
                     fs.append(Finding(
                         "error", "覆盖矩阵",
@@ -2003,7 +2081,7 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
                     ))
             if fpath in known_tests:
                 continue
-            if not (repo.root / fpath).exists():
+            if _resolve_pin_path(repo, fpath, plan.modules)[0] is None:
                 fs.append(Finding(
                     "error", "覆盖矩阵",
                     f"矩阵引用了不存在的文件: {fpath}",
@@ -2182,7 +2260,7 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
                 fpath = p.split(":")[0]
                 if fpath in bad_pins:
                     continue      # 越界的钉已经在上面报红了，别去读它
-                if not (repo.root / fpath).exists():
+                if _resolve_pin_path(repo, fpath, plan.modules)[0] is None:
                     fs.append(Finding(
                         "error", "数据一致性",
                         f"一致性落点指向的文件不存在: {fpath}",
@@ -2243,7 +2321,7 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
                 fpath = p.split(":")[0]
                 if fpath in bad_pins:
                     continue      # 越界的钉已经在上面报红了，别去读它
-                if not (repo.root / fpath).exists():
+                if _resolve_pin_path(repo, fpath, plan.modules)[0] is None:
                     fs.append(Finding(
                         "error", "约束：不引入中间件",
                         f"对账测试落点指向的文件不存在: {fpath}",
@@ -2284,7 +2362,7 @@ def check_plan(plan: Plan, repo: Repo) -> list[Finding]:
             fpath = p.split(":")[0]
             if fpath in bad_pins:
                 continue          # 越界的钉已经在上面报红了，别去读它
-            if not (repo.root / fpath).exists():
+            if _resolve_pin_path(repo, fpath, plan.modules)[0] is None:
                 fs.append(Finding(
                     "error", "复用表",
                     f"声称复用的文件不存在: {fpath}",

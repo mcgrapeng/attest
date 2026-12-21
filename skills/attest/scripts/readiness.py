@@ -60,7 +60,12 @@ import redact  # noqa: E402
 CODE_EXT = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
             ".py", ".pyi"}
 SKIP_DIRS = {"node_modules", ".git", "dist", "build", "coverage", ".next",
-             "out", "target", ".venv", "venv"}
+             "out", "target", ".venv", "venv",
+             # 变异测试的产物副本目录（mutmut / cargo-mutants / go-mutesting）：
+             # 里面是**源码的完整拷贝**，扫进去会让「重复造轮子」判据说
+             # 每个符号在别处都有同名实现（Thinkback 实测：37 个假报告）。
+             # 这些目录通常未纳入版本控制，也不是产品的源码。
+             "mutants", "variants", "mutant", ".mutants"}
 
 # 仓库级测试目录（独立于模块目录的常见布局）
 REPO_TEST_DIRS = ("test", "tests", "spec")
@@ -212,6 +217,14 @@ def _looks_like_test_file(p: Path, rel_to_dir: Path | None = None) -> bool:
     return bool(re.search(r"\.(ts|tsx|js|jsx|mjs|cjs)$", name))
 
 
+#: Python 的真后端测试**目录** —— 这些要起服务/连真库，属于 itest 车道。
+#: 只认目录名（`tests/integration/`），不认文件名 ——
+#: `test_contract.py`、`test_functional_x.py` 这类单测文件名不该被当成真后端。
+_PY_ITEST_DIR_RE = re.compile(
+    r"(^|/)(integration|integrations|e2e|acceptance|itest|itests)(/|$)",
+    re.I,
+)
+
 # 测试目录里的辅助子目录 —— 里面是 fixture/helper，不是测试
 _TEST_HELPER_DIRS = {
     "support", "supports", "helper", "helpers", "fixture", "fixtures",
@@ -230,12 +243,17 @@ _TEST_NON_TEST_NAMES = {
 
 
 def _module_tokens(m: Module) -> list[str]:
-    """这个模块在测试文件里可能出现的名字（实现见 `module_names`）。"""
+    """这个模块在测试文件里可能出现的名字（实现见 `module_names`）。
+
+    **包名用模块自己的那一层**（`app.infrastructure.auth` ⇒ `auth`），
+    不是顶层包（`app`）—— 顶层包名太泛，提到它的测试文件会被全归到这个
+    模块（Culprit 实测：把 20 多个别的模块的测试都算成了 auth 的）。
+    """
     try:
         rel = str(m.base.relative_to(m.root))
     except ValueError:
         rel = ""
-    return module_tokens(rel, module_names.python_package_dir(m.base))
+    return module_tokens(rel, module_names.own_package_dir(m.base))
 
 
 def repo_level_tests(root: Path, m: Module,
@@ -382,7 +400,14 @@ def discover_module(root: Path, modpath: str,
         elif re.search(r"\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$", rel):
             m.tests.append(p)
         elif re.search(r"(^|/)(test_[^/]+|[^/]+_test)\.pyi?$", rel):
-            m.tests.append(p)
+            # Python 的 integration/e2e 目录是**真后端车道**（要起服务/连真库），
+            # 不是单元测试 —— 混进 m.tests 会让「跑模块的测试」卡死
+            # （Culprit 实测：tests/integration/*.py 每个都跑不完 70s）。
+            # 跟 TS 的 `.itest.` 同一口径：它们要 --include-itest 才跑。
+            if _PY_ITEST_DIR_RE.search(rel):
+                m.itests.append(p)
+            else:
+                m.tests.append(p)
         elif _SUPPORT_RE.search(rel):
             m.support.append(p)      # 测试支撑，不是核心逻辑
         else:
@@ -392,7 +417,7 @@ def discover_module(root: Path, modpath: str,
     m.repo_tests.extend(all_repo_tests)
     for p in attributed:
         rel = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
-        if ".itest." in rel:
+        if ".itest." in rel or _PY_ITEST_DIR_RE.search(rel):
             m.itests.append(p)
         else:
             m.tests.append(p)
@@ -1128,6 +1153,12 @@ def run_coverage(m: Module, timeout: int = 120,
             return t, "", f"{t.name}: 测试跑超时（{timeout}s）", 124
         except FileNotFoundError as e:
             return t, "", f"{t.name}: 项目的测试命令跑不起来（{e.filename}）", 127
+        except PermissionError as e:
+            # macOS 沙箱里执行一个不存在的可执行文件抛的是 PermissionError，
+            # 不是 FileNotFoundError —— 不接住就会以 traceback 结束。
+            return t, "", f"{t.name}: 项目的测试命令跑不起来（{e.filename}）", 127
+        except OSError as e:
+            return t, "", f"{t.name}: 项目的测试命令跑不起来（{e}）", 127
         if os.environ.get("ATTEST_DEBUG_LANE"):
             import sys as _sys
             # 调试输出**也要脱敏** —— 它是测试进程的原始 stdout/stderr，
@@ -1260,9 +1291,18 @@ def aggregate_test_command(m: Module, root: Path) -> tuple[str, list[str]] | Non
     cmd = _js_test_script(m)
     if cmd:
         return cmd, []
-    pj = root / "pyproject.toml"
-    if pj.is_file() and "pytest" in pj.read_text(encoding="utf-8",
-                                               errors="replace"):
+    # Python 仓：四种 pytest 配置都认（pyproject / pytest.ini / setup.cfg / tox.ini）。
+    # 之前只认 pyproject.toml ⇒ 用 pytest.ini 或 setup.cfg 声明测试的仓库
+    # 拿不到聚合测试命令 ⇒ 「找不到仓库自己的测试车道」（Culprit 实测）。
+    # `python_test_cmd` 本来就认这四种（口径在那一处）—— 这里跟着它走。
+    for name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
+        cfg = root / name
+        if not cfg.is_file():
+            continue
+        txt = cfg.read_text(encoding="utf-8", errors="replace")
+        # tox.ini 的 `[tox]` 段不一定是 pytest；tox 里出现 pytest 关键字才算。
+        if name == "tox.ini" and "pytest" not in txt:
+            continue
         exe, tests = python_test_cmd(m, root)
         if exe:
             return exe, list(tests)
@@ -1398,6 +1438,9 @@ def _run_aggregate(ws: Path, cmd: str, extra: list[str],
                                     start_new_session=posix)
         except FileNotFoundError as e:
             return 127, f"聚合测试命令跑不起来（{e.filename}）"
+        except (PermissionError, OSError) as e:
+            # macOS 沙箱执行不存在的可执行文件抛 PermissionError。
+            return 127, f"聚合测试命令跑不起来（{e.filename or e}）"
         try:
             out, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -2424,6 +2467,17 @@ def find_gate_scripts(m: Module, root: Path) -> list[tuple[Path, str, str]]:
                     or _covers_module(m, ws)):
                 continue
             cands.append((ws, name, cmd))
+    if not cands and m.lang == "py":
+        # Python 仓**没有覆盖率闸**时（只有 pytest.ini / setup.cfg 声明测试），
+        # 退回用 pytest 本身当车道 ——
+        # 否则「测试全绿」判据永远说「测试命令跑不起来」（Culprit 实测）。
+        # 覆盖率闸有 ⇒ 上面那条已找到，这里不重复。
+        exe, tests = python_test_cmd(m, root)
+        if exe:
+            parts = [exe]
+            if tests:
+                parts.extend(tests)
+            cands.append((m.workspace or root, "pytest", " ".join(parts)))
     if not cands:
         return []
     return _entries(cands)
@@ -2563,6 +2617,8 @@ def run_gate(ws: Path, name: str, cmd: str, extra: list[str] | None = None,
         return 124, f"{name}: 超时（{timeout}s）", env_over
     except FileNotFoundError as e:
         return 127, f"{name}: 跑不起来（{e.filename}）", env_over
+    except (PermissionError, OSError) as e:
+        return 127, f"{name}: 跑不起来（{e.filename or e}）", env_over
     return r.returncode, r.stdout + r.stderr, env_over
 
 
@@ -2679,8 +2735,10 @@ def run_reconciler(m: Module, ws: Path, name: str, cmd: str,
                            encoding="utf-8", timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return [], [], [], Path(out_dir), None
-    except FileNotFoundError:
+    except FileNotFoundError as e:
         return [], [], [], Path(out_dir), None
+    except (PermissionError, OSError) as e:
+        return [], [], [], Path(out_dir), f"pytest 跑不起来（{e.filename or e}）"
     text = r.stdout + r.stderr
     lines = text.splitlines()
     raw_rows = [ln.strip() for ln in lines if ln.strip().startswith("|")]
@@ -3561,6 +3619,17 @@ def check_failure_diagnostics(failed: list[str], *, tests_found: bool = True,
                  evidence_kind="executed")
 
 
+def _python_has_own_coverage_gate(m: Module, root: Path) -> bool:
+    """Python 仓自己有没有覆盖率闸（Makefile / tox 里的 cov 目标）。
+
+    有 ⇒ 走 `run_gates`（那是仓库自己的口径，认它的结论）；
+    没有 ⇒ 走 `run_python_coverage`（我们用 pytest-cov 采覆盖率）。
+    """
+    for _ws, _name, _cmd, _body in _python_script_targets(root, "cov"):
+        return True
+    return False
+
+
 def check_tests_green(failed: list[str],
                      setup_errors: list[str] | None = None,
                      tests_found: bool = True,
@@ -3697,7 +3766,22 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
     out_dir = tempfile.mkdtemp(prefix="pycov-")
     cmd = [exe, f"--cov={pkg.name}", f"--cov-report=json:{out_dir}/cov.json",
            "-q"]
-    cmd += tests or ["."]
+    # **只跑与本模块相关的测试文件**（Culprit 实测：跑全量 113 个文件要
+    # ~50 分钟，本机根本跑不完 ⇒ 报告拿不到任何东西）。
+    # 模块自己的测试（m.tests）才是「这个模块测到了什么」的答案；
+    # 拿不到时退到配置里的 testpaths。
+    mod_tests = [p for p in m.tests if p.suffix == ".py"]
+    partial = bool(mod_tests)
+    if partial:
+        cmd += [str(p.relative_to(root)) for p in mod_tests]
+    else:
+        cmd += tests or ["."]
+    if partial:
+        # 只跑模块的测试 ⇒ **全仓覆盖率必然低于仓库的门槛**
+        # （Culprit 的 .coveragerc 有 fail_under=88，跑 13 个文件必然不达标
+        # ⇒ pytest 退出码非 0 ⇒ 报告误判成「测试没跑起来」）。
+        # 我们要的是**模块的**覆盖率，不是全仓门槛 ⇒ 这次不适用它。
+        cmd.append("--cov-fail-under=0")
     env = child_env()
     try:
         r = subprocess.run(cmd, cwd=root, capture_output=True, text=True,
@@ -3706,6 +3790,8 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
         return {}, [], [], f"pytest 超时（{timeout}s）"
     except FileNotFoundError as e:
         return {}, [], [], f"pytest 跑不起来（{e.filename}）"
+    except (PermissionError, OSError) as e:
+        return {}, [], [], f"pytest 跑不起来（{e.filename or e}）"
     out = r.stdout + r.stderr
     failed = [ln.strip() for ln in out.splitlines()
               if ln.strip().startswith("FAILED")]
@@ -3744,8 +3830,13 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
             # 缺这个键会被判未实测（缺键 ≠ 没有未覆盖行），所以不能省。
             "uncovered": set(missing),
         }
-    note = (f"pytest-cov 实跑（{pkg.name}，{len(tests) or 0} 个测试目录）；"
-            f"coverage.py 的合并是确定的 ⇒ 一次就够")
+    if partial:
+        note = (f"pytest-cov 实跑（{pkg.name}，只跑本模块的 {len(mod_tests)} 个"
+                f"测试文件 ⇒ 这是**模块级**覆盖率，不是全仓；仓库自己的"
+                f"全仓门槛这次不适用）")
+    else:
+        note = (f"pytest-cov 实跑（{pkg.name}，{len(tests) or 0} 个测试目录）；"
+                f"coverage.py 的合并是确定的 ⇒ 一次就够")
     if errors:
         note += f"；另有 {len(errors)} 个用例 setup 报错（环境没就绪，不是断言失败）"
     return cov, failed, errors, note
@@ -5580,6 +5671,14 @@ def run_readiness(args) -> int:
 
     def _run_lane() -> tuple[dict, list[str], list[str], str, list[str]]:
         """跑一次测试车道 ⇒ (覆盖率, 失败用例, setup 报错, 原始输出, 逐闸说明)。"""
+        # Python 仓走自己的路（整包 pytest + pytest-cov）——
+        # `run_gates` 会把 `pytest tests` 当成一条闸门整条跑：
+        # ① 跑的是**全部**测试文件，不是模块的（大仓上跑到天荒地老）；
+        # ② pytest 没带 --cov ⇒ 拿不到覆盖率表。
+        # `run_python_coverage` 认 pytest-cov 的输出，也走整包（一次进程）。
+        if m.lang == "py" and not _python_has_own_coverage_gate(m, root):
+            cov_, failed_, setup_, raw_ = run_python_coverage(m, root)
+            return cov_, failed_, setup_, raw_, []
         if gate_scripts:
             cov_, failed_, setup_, notes_ = run_gates(m, gate_scripts)
             return cov_, failed_, setup_, "", notes_
@@ -5932,12 +6031,14 @@ def main(argv: list[str]) -> int:
                     metavar="上次.json",
                     help="与上一次的 readiness.py --json 输出对比 —— "
                          "报出哪些判据变好、变差、新暴露、信号丢了。"
-                         "不带文件名 ⇒ 用默认位置（<仓库根>/.attest/last.json）")
+                         "不带文件名 ⇒ 用默认位置"
+                         "（<仓库根>/.attest/<模块名>.json，按模块分开）")
     ap.add_argument("--snapshot", nargs="?", const=compare.DEFAULT_SNAPSHOT_MARK,
                     metavar="文件",
                     help="把这次的机器可读结果存成快照（下次 --compare 用）—— "
                          "**显式要求时才写盘**，默认不改你的仓库。"
-                         "不带文件名 ⇒ 存到默认位置（<仓库根>/.attest/last.json）")
+                         "不带文件名 ⇒ 存到默认位置"
+                         "（<仓库根>/.attest/<模块名>.json，按模块分开）")
     ap.add_argument("--verbose", action="store_true", help="打印测试原始输出")
     ap.add_argument("--test-tenant", action="append", default=[],
                     help="声明测试租户（可重复；精确名或前缀）—— "

@@ -5,6 +5,43 @@
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-21
+
+**Action 的产出对外可见了。补上 `outputs` 段，让调用方拿得到报告路径和退出码。**
+
+### 为什么
+
+`action.yml` 一直**没有 `outputs:` 段** ⇒ composite action 的 step outputs 无法被外部读到
+⇒ 调用方写 `${{ steps.attest.outputs.report_path }}` 永远是空字符串。
+
+这个缺陷在 `uses: ./` 的用法下看不出来 —— 当时的断言只读 `steps.strict.outcome`，
+不读 outputs。直到改用 `uses: owner/repo@tag` 做真实验证，才撞上。
+
+### 改了什么
+
+**新增**
+
+| 改动 | 说明 |
+|---|---|
+| `action.yml` 补 `outputs:` 段 | `report_path`（报告文件的绝对路径）、`exit_code`（readiness 的退出码）。调用方不用再猜 `$RUNNER_TEMP/attest-report.txt` |
+
+**修的**
+
+| 修的 | 说明 |
+|---|---|
+| `test_ci_pinning` 误判 YAML 注释 | 守卫的正则把注释里的 `uses: owner/repo@tag` 当成真引用。改成只匹配非注释行 |
+| `test_ci_pinning` 不给自有仓库留口子 | 自有仓库引用不是供应链入口，允许用 tag；第三方 action 仍强制钉 SHA |
+| tag 引用验证拆成独立 workflow | `uses: 同仓库@tag` 在 **push 触发时解析会失败**，而且报错误导性地指向排在它前面的 `actions/checkout`。拆成只挂 `workflow_dispatch` 的 `action-tag-check.yml` |
+| tag 断言用 `GITHUB_WORKSPACE` | `GITHUB_ACTION_PATH` 在 workflow 的普通 `run:` step 里**是空的**（它只在 composite action 内部有效）。而 `git -C ""` 会落回当前目录、**碰巧**是对的 —— 看着像版本不对，实际是路径用错 |
+
+### 实测结论（不是推断）
+
+`uses: mcgrapeng/attest@v2.0.0` 在真实 ubuntu runner 上验证过：
+
+- **代码来自当前 checkout**，不是独立目录 ⇒ 想跑发布的那份，`actions/checkout` 必须带 `ref: <tag>`
+- **push 触发解析失败**，`workflow_dispatch` 触发成功 ⇒ 同仓库 tag 引用只挂手动触发
+- **报错信息误导**：真的失败的是同仓库 tag 引用，但错误打在第一个被解析的外部 action 上
+
 ## [2.0.0] - 2026-12-20
 
 **工具瘦了，规范胖了。删掉全部生成器，把 25 条判据发布成语言中立规范。**

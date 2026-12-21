@@ -5,6 +5,59 @@
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-22
+
+**发版不用再改 workflow 文件了。tag 验证改用浮动 major tag，加了发版脚本。**
+
+### 为什么
+
+`action-tag-check.yml` 里写着 `uses: mcgrapeng/attest@v2.0.1` —— **每次发版都要改
+这个文件**（改 tag、跑、改回来）。三处硬编码（`uses:`、`ref:`、断言里的 tag 名）。
+
+想改成读输入参数，**做不到** —— `uses:` 里不能用任何 context（2026-12-22 实测，
+三个都试过）：
+
+| 写法 | 结果 |
+| --- | --- |
+| `uses: mcgrapeng/attest@${{ inputs.tag }}` | ❌ `Unrecognized named-value: 'inputs'` |
+| `uses: mcgrapeng/attest@${{ env.ATTEST_TAG }}` | ❌ `Unrecognized named-value: 'env'` |
+| `uses: mcgrapeng/attest@${{ matrix.tag }}` | ❌ `Unrecognized named-value: 'matrix'` |
+
+官方文档的 context 可用性表里**没有 `jobs.<job_id>.steps.uses` 这一行** ——
+`uses:` 必须是**字面量**，这是硬限制，不是配置问题。
+
+### 改了什么
+
+**新增**
+
+| 改动 | 说明 |
+|---|---|
+| `tools/release.sh` | 一条命令做完发版：打 tag、推 tag、**更新浮动 major tag**、发 release。浮动 tag 的更新收在这里 —— 手工打 tag 忘了更新它，验证就会验到旧版本 |
+| 浮动 major tag `v2` | `action-tag-check.yml` 里 `uses: mcgrapeng/attest@v2` 指向它。发版时 `git tag -f v2` 更新指向 ⇒ **workflow 文件从此不用改** |
+
+**修的**
+
+| 修的 | 说明 |
+|---|---|
+| 断言不再靠「checkout 到同一个 ref」来证明版本 | 那个做法**证不出什么** —— 恰好 checkout 到同一个 commit，看起来像「代码来自 checkout」，实际是巧合 |
+| 断言改成查两个 tag 的远端指向 | `git ls-remote origin 'refs/tags/X^{}'` 拿远端真实指向。`v2` 与用户填的版本必须指向同一个 commit，否则直接报「两者不一致」 |
+| 代码形态检查按 tag 检出到临时目录 | workspace 的 HEAD 是 master，不是被跑的代码。改成把 tag 检出到 `mktemp -d` 再看 |
+
+### 一条被推翻的结论（更正 2.0.1 里的说法）
+
+2.0.1 的「实测结论」写的是「**代码来自当前 checkout**，不是独立目录」——
+**这是错的**。判定实验（2026-12-22）：
+
+- workspace 检出 **v2.0.0**（`action.yml` **没有** outputs 段）
+- `uses: mcgrapeng/attest@v2` 指向 **v2.0.1**（**有** outputs 段）
+- 跑出来的 outputs：`report_path=[/home/runner/work/_temp/attest-report.txt]`、
+  `exit_code=[1]` ⇒ **有真值**
+
+⇒ 跑的是 **v2 指向的那个 commit**，与 workspace 无关。
+
+上一轮之所以得出相反结论：当时**显式 checkout 了同一个 ref**，HEAD 恰好相同，
+看起来像来自 checkout —— 那是巧合。
+
 ## [2.0.1] - 2026-12-21
 
 **Action 的产出对外可见了。补上 `outputs` 段，让调用方拿得到报告路径和退出码。**
@@ -38,9 +91,13 @@
 
 `uses: mcgrapeng/attest@v2.0.0` 在真实 ubuntu runner 上验证过：
 
-- **代码来自当前 checkout**，不是独立目录 ⇒ 想跑发布的那份，`actions/checkout` 必须带 `ref: <tag>`
+- **`uses: owner/repo@tag` 会独立检出 tag 的代码**，与 workspace 的 checkout 无关
+  （判定实验：workspace 检出 v2.0.0（无 outputs 段），`uses: @v2` 指向 v2.0.1（有
+  outputs 段），跑出来的 outputs 有真值 ⇒ 跑的是 v2.0.1 的代码）
 - **push 触发解析失败**，`workflow_dispatch` 触发成功 ⇒ 同仓库 tag 引用只挂手动触发
 - **报错信息误导**：真的失败的是同仓库 tag 引用，但错误打在第一个被解析的外部 action 上
+- **`uses:` 里不能用任何 context**：`inputs` / `env` / `matrix` 三种都报
+  `Unrecognized named-value` ⇒ `uses:` 必须是字面量，这是硬限制
 
 ## [2.0.0] - 2026-12-20
 

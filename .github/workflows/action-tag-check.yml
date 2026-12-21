@@ -1,19 +1,38 @@
 # **tag 引用**能不能用 —— 单独一个 workflow，且**只挂 workflow_dispatch**。
 #
-# 为什么单独一个、且不挂 push（2026-12-21 实测踩到）：
+# ── 为什么用浮动 tag（v2）而不是把版本号写进文件 ──────────────────────
 #
-# `uses: mcgrapeng/attest@v2.0.1` 引用的是**本仓库自己的发布版本**。
+# `uses:` 里**不能用任何 context**（2026-12-22 实测，三个都试过）：
+#
+# | 写法 | 结果 |
+# | --- | --- |
+# | `uses: mcgrapeng/attest@${{ inputs.tag }}` | ❌ `Unrecognized named-value: 'inputs'` |
+# | `uses: mcgrapeng/attest@${{ env.ATTEST_TAG }}` | ❌ `Unrecognized named-value: 'env'` |
+# | `uses: mcgrapeng/attest@${{ matrix.tag }}` | ❌ `Unrecognized named-value: 'matrix'` |
+#
+# 官方文档的 context 可用性表里**没有 `jobs.<job_id>.steps.uses` 这一行**
+# —— `uses:` 必须是**字面量**，这是硬限制，不是配置问题。
+#
+# ⇒ 想让「发版」不用改这个文件，就只能让 `uses:` 指向一个**不变的引用**。
+# 这里用**浮动 major tag `v2`**（跟 actions/checkout@v4 一个路子）：
+#
+#   发版流程：git tag -f v2 <新版本 commit> && git push -f origin v2
+#
+# **这个文件从此不用再动。**
+#
+# ── 为什么单独一个、且不挂 push ──────────────────────────────────────
+#
+# `uses: mcgrapeng/attest@v2` 引用的是**本仓库自己的发布版本**。
 # push 事件触发时，Actions 解析「当前仓库的 action」会在**这次 push 的 ref
-# 上下文**里找那个 tag —— 而 v2.0.1 指向的 commit 不在这次 push
-# 的对象集合里（action 下载走 git fetch，拿不到非本次 push 的对象）
-# ⇒ 解析失败。
+# 上下文**里找那个 tag —— 而 v2 指向的 commit 不在这次 push 的对象集合里
+# （action 下载走 git fetch，拿不到非本次 push 的对象）⇒ 解析失败。
 #
 # 而且它报的错是**误导性的**：
 #
 #   Unable to resolve action `actions/checkout@11d5960a...`, unable to find version
 #
 # 指向 checkout —— 但 checkout 的 SHA 完全正确（就是 actions/checkout 的 v4
-# tag）。真正失败的是排在它后面的 `mcgrapeng/attest@v2.0.0`（错误信息落在
+# tag）。真正失败的是排在它后面的 `mcgrapeng/attest@v2`（错误信息落在
 # 第一个被解析的外部 action 上）。
 #
 # 实测矩阵（同一个 workflow 文件，只改触发方式）：
@@ -23,110 +42,151 @@
 # | `workflow_dispatch` | ✅ success |
 # | `push` | ❌ 上述误导性错误 |
 #
-# 四个探针确认了 tag 引用本身没问题（全部 success）：
-#   · 只引用 tag（无 checkout）—— Action 本身执行成功
-#   · checkout + tag 引用
-#   · checkout + setup-python + tag 引用
-#   · 同一 workflow 里 `uses: ./` 与 tag 引用共存
+# ── 「跑的到底是哪份代码」：实测结论 ──────────────────────────────────
 #
-# 所以：**tag 引用是好的，只是不能挂在 push 上**。发布新 tag 后手动触发这个
-# workflow 验一遍。
+# **`uses: owner/repo@tag` 会独立检出 tag 的代码**，与 workspace 的 checkout
+# 无关。判定实验（2026-12-22）：
 #
-# 另两条实测结论（都在下面的断言里体现了）：
+#   · workspace 检出 v2.0.0（**没有** outputs 段）
+#   · `uses: mcgrapeng/attest@v2` 指向 v2.0.1（**有** outputs 段）
+#   · 跑出来的 outputs：`report_path=[...]`、`exit_code=[1]` ⇒ **有真值**
+#
+# ⇒ 跑的是 **v2 指向的那个 commit**，不是 workspace 的 HEAD。
+# （2026-12-21 那次结论是错的 —— 当时显式 checkout 了同一个 ref，HEAD 恰好
+# 相同，看起来像来自 checkout。）
+#
+# 下面「断言」节里的一致性检查就是靠这条成立的。
+#
+# ── 另外两条实测结论 ────────────────────────────────────────────────
+#
 #   · `GITHUB_ACTION_PATH` 在 workflow 的普通 `run:` step 里是**空的** ——
 #     它只在 composite action **内部**有效。要看代码在哪，用 `GITHUB_WORKSPACE`。
 #   · composite action 的 step outputs **必须在 action.yml 的 `outputs:` 段声明**
 #     才能被外部读到；不声明的话 `${{ steps.x.outputs.y }}` 是空字符串。
-#     （v2.0.1 起 action.yml 有 outputs 段 ⇒ 下面直接读它，不再靠约定路径。）
+#     （v2.0.1 起 action.yml 有 outputs 段 ⇒ 下面直接读它。）
 name: Action tag reference check
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          要验证的发布版本。默认 v2（浮动 major tag）—— 发版时更新 v2 的指向即可，
+          这个 workflow 文件不用改。填具体版本号（如 v2.0.1）也行，但必须与 v2
+          当前指向同一个 commit，否则断言会报「两者不一致」。
+        required: false
+        type: string
+        default: 'v2'
 
 permissions:
   contents: read
 
 jobs:
   tagged:
-    name: "用 @v2.0.1 这个 tag 引用跑一遍"
+    name: "用 @v2 这个 tag 引用跑一遍"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
-          # **检出 tag 指向的那个 commit** —— GitHub 把「同仓库的 action
-          # 引用」当作当前仓库的 action 处理，代码来自**这个 checkout**，
-          # 不是独立的 tag 检出目录（实测 GITHUB_ACTION_PATH =
-          # /home/runner/work/attest/attest）。
-          # 所以要让跑的代码确实是发布出去的那份，checkout 就得检出那个 tag。
-          ref: v2.0.1
+          # 检出**当前 master**（默认行为）—— 它只用来给 attest 一个被检查的
+          # 仓库，以及给下面的断言提供 git 仓库（git ls-remote / git show）。
+          #
+          # **被跑的代码不来自这里** —— `uses: owner/repo@tag` 会独立检出
+          # tag 的代码（实测结论见文件头）。
+          fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.11'
 
       - name: 用 tag 引用跑 attest
         id: attest
-        uses: mcgrapeng/attest@v2.0.1
+        uses: mcgrapeng/attest@v2
         with:
           module: skills/attest/scripts
           strict: 'false'
           comment: 'false'
 
-      - name: "断言 —— 跑的确实是 v2.0.1 的代码"
+      - name: "断言 —— 跑的是 v2 指向的那个 commit 的代码"
+        env:
+          WANTED_TAG: ${{ inputs.tag }}
         run: |
-          # **直接读 `${{ steps.attest.outputs.report_path }}`** ——
-          # v2.0.1 起 action.yml 声明了 outputs 段，这条读到的是真值。
-          # （v2.0.0 没有 outputs 段 ⇒ 这里读到空字符串。）
+          set -uo pipefail
+
+          # ── 1. outputs 可读 ────────────────────────────────────────
+          # composite action 的 outputs 必须先在 action.yml 的 `outputs:` 段
+          # 声明，否则外部读到的是空字符串。v2.0.1 起有这一段。
           REPORT="${{ steps.attest.outputs.report_path }}"
+          EXIT_CODE="${{ steps.attest.outputs.exit_code }}"
           if [ -z "$REPORT" ]; then
             echo "::error::outputs.report_path 是空的 —— action.yml 的 outputs 段没生效？"
             exit 1
           fi
-          if [ ! -s "$REPORT" ]; then
-            echo "::error::tag 引用没有产出报告（$REPORT 为空）"
-            ls -la "$RUNNER_TEMP" 2>&1 | head -10
-            exit 1
-          fi
-          # exit_code 也是 outputs 段的一部分 —— 0/1/2 都要有值
-          EXIT_CODE="${{ steps.attest.outputs.exit_code }}"
           if [ -z "$EXIT_CODE" ]; then
             echo "::error::outputs.exit_code 是空的 —— action.yml 的 outputs 段没生效？"
             exit 1
           fi
+          if [ ! -s "$REPORT" ]; then
+            echo "::error::tag 引用没有产出报告（$REPORT 为空）"
+            exit 1
+          fi
 
-          # **用 `$GITHUB_WORKSPACE`，不是 `$GITHUB_ACTION_PATH`** ——
-          # 后者在 workflow 的普通 `run:` step 里是**空的**（实测
-          # `GITHUB_ACTION_PATH=`），它只在 composite action **内部**有效。
-          # 空路径会让 `git -C ""` 落回当前目录，**碰巧**是对的 ⇒ 更迷惑。
+          # ── 2. 两个 tag 必须指向同一个 commit ──────────────────────
+          # `uses: mcgrapeng/attest@v2` 跑的是 **v2** 指向的 commit；
+          # WANTED_TAG 是用户填的、要断言的那个发布版本。两者不一致 ⇒
+          # 断言的对象和实际跑的东西不是一份 ⇒ 直接报出来，别装作验过了。
           #
-          # 为什么是工作区而不是独立的 tag 检出目录：GitHub 把「同仓库的
-          # action 引用」当作当前仓库的 action 处理（实测
-          # GITHUB_WORKSPACE = /home/runner/work/attest/attest）⇒ 跑的代码
-          # 来自**这个 checkout**。所以 checkout 必须检出 tag 指向的 commit
-          # （上面 `ref: v2.0.1`）⇒ 跑的才是发布出去的那份。
-          HEAD_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || echo '')"
-          TAG_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse 'v2.0.1^{commit}' 2>/dev/null || echo '')"
-          echo "HEAD=$HEAD_SHA  v2.0.1=$TAG_SHA  exit_code=$EXIT_CODE"
-          if [ -z "$HEAD_SHA" ] || [ "$HEAD_SHA" != "$TAG_SHA" ]; then
-            echo "::error::跑的代码不是 v2.0.1 指向的 commit（HEAD=$HEAD_SHA）"
+          # **用 `git ls-remote` 拿的是远端的真实指向** —— 不用本地 tag，
+          # 因为本地可能过期（`git fetch --tags` 只在 fetch-depth 够时才全）。
+          remote_sha() {
+            git ls-remote origin "refs/tags/$1^{}" 2>/dev/null | awk 'NR==1{print $1}'
+          }
+          V2_SHA="$(remote_sha v2)"
+          WANT_SHA="$(remote_sha "$WANTED_TAG")"
+          echo "v2=$V2_SHA  $WANTED_TAG=$WANT_SHA  exit_code=$EXIT_CODE"
+          if [ -z "$V2_SHA" ]; then
+            echo "::error::远端没有 refs/tags/v2 —— 浮动 tag 不存在"
             exit 1
           fi
-          # 再确认这份代码确实是 v2.0.1 的形态
-          SPEC="$GITHUB_WORKSPACE/skills/attest/references/criteria-spec.md"
-          if [ ! -f "$SPEC" ]; then
-            echo "::error::tag 里没有 criteria-spec.md ⇒ 不是 v2.0.x 的代码"
+          if [ -z "$WANT_SHA" ]; then
+            echo "::error::远端没有 refs/tags/$WANTED_TAG"
             exit 1
           fi
-          # v2.0.x 的 req_plan.py 只剩 check（v0.1.x 还有 new/scaffold/upgrade）
+          if [ "$V2_SHA" != "$WANT_SHA" ]; then
+            echo "::error::$WANTED_TAG（$WANT_SHA）与 v2（$V2_SHA）不是同一个 commit"
+            echo "::error::⇒ 跑的是 v2 的代码，断言的对象是 $WANTED_TAG —— 两者不一致"
+            exit 1
+          fi
+
+          # ── 3. 那个 commit 的代码形态符合 v2.x ─────────────────────
+          # **按 tag 检出到临时目录再看** —— workspace 的 HEAD 是 master，
+          # 不是被跑的代码。
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          if ! git fetch --quiet --depth 1 origin \
+               "refs/tags/$WANTED_TAG:refs/tags/_verify_$WANTED_TAG" 2>/dev/null; then
+            echo "::error::fetch refs/tags/$WANTED_TAG 失败"
+            exit 1
+          fi
+          git --work-tree="$WORK" checkout --quiet "refs/tags/_verify_$WANTED_TAG" -- . 2>/dev/null \
+            || git archive "refs/tags/_verify_$WANTED_TAG" | tar -x -C "$WORK"
+
+          # v2.0.1 起 action.yml 有 outputs 段（v2.0.0 没有）
+          if ! grep -qE '^\s*outputs:' "$WORK/action.yml"; then
+            echo "::error::tag 里没有 outputs 段 ⇒ 不是 v2.0.1+ 的代码"
+            exit 1
+          fi
+          # v2.x 有判据规范文件（v0.1.x 没有）
+          if [ ! -f "$WORK/skills/attest/references/criteria-spec.md" ]; then
+            echo "::error::tag 里没有 criteria-spec.md ⇒ 不是 v2.x 的代码"
+            exit 1
+          fi
+          # v2.x 的 req_plan.py 只剩 check（v0.1.x 还有 new/scaffold/upgrade）
           if grep -qE 'add_parser\("(new|scaffold|upgrade)"' \
-               "$GITHUB_WORKSPACE/skills/attest/scripts/req_plan.py"; then
-            echo "::error::tag 里的 req_plan.py 还有生成器子命令 ⇒ 不是 v2.0.x"
+               "$WORK/skills/attest/scripts/req_plan.py"; then
+            echo "::error::tag 里的 req_plan.py 还有生成器子命令 ⇒ 不是 v2.x"
             exit 1
           fi
-          # **outputs 段确实在这个 tag 里**（v2.0.0 没有）
-          if ! grep -qE '^\s*outputs:' "$GITHUB_WORKSPACE/action.yml"; then
-            echo "::error::tag 里的 action.yml 没有 outputs 段 ⇒ 不是 v2.0.1"
-            exit 1
-          fi
-          echo "确认跑的是 v2.0.1 的代码 ✓"
+
+          echo "确认跑的是 $WANTED_TAG（$V2_SHA）的代码 ✓"
           echo "--- 报告尾部 ---"
           tail -8 "$REPORT"

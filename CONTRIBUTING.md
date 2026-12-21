@@ -192,6 +192,35 @@ not running". The CLI subcommand waits for the engine properly.
 - If a change alters what the tool reports, update `skills/attest/SKILL.md` in the same
   change — the skill contract and the implementation are read together.
 
+## Releasing
+
+Releases are cut from `master` only. One command does the whole thing:
+
+```bash
+./tools/release.sh v2.1.0
+```
+
+It tags the release, pushes the tag, **updates the floating major tag** (`v2`),
+and creates the GitHub release with the notes taken from that version's
+CHANGELOG section. The script refuses to run if `CHANGELOG.md` has no section
+for the version, if the branch is not `master`, or if the working tree is dirty.
+
+The floating tag is not optional. `uses:` cannot contain any context —
+`${{ inputs.x }}`, `${{ env.x }}` and `${{ matrix.x }}` all fail with
+`Unrecognized named-value` — so the reference has to be a literal. A floating
+major tag is what lets a release ship without editing the workflow file.
+
+After the release, verify it by hand:
+
+```bash
+gh workflow run action-tag-check.yml --ref master -f tag=v2.1.0
+```
+
+That workflow has to be dispatched manually: under a `push` event, Actions
+resolves a same-repository tag reference in the context of that push, and the
+tag's commit is not in the push's object set, so the resolution fails — with an
+error that misleadingly blames the first external action in the file.
+
 ## What is being built next
 
 Issues labelled *good first issue* are the smallest useful steps; a pull

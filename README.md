@@ -210,7 +210,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - uses: mcgrapeng/attest@v2.0.1
+      - uses: mcgrapeng/attest@v2
         with:
           module: src/auth
 ```
@@ -440,7 +440,7 @@ than buried in a document:
 
 ## Status
 
-**Actively developed. Released as `v2.0.1`.** The criteria and the skill
+**Actively developed. Released as `v2.0.2`.** The criteria and the skill
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 

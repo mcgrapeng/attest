@@ -1,0 +1,20 @@
+name: probe uses matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        tag: ['v2.0.1']
+    steps:
+      - uses: mcgrapeng/attest@${{ matrix.tag }}
+        with:
+          module: skills/attest/scripts
+          strict: 'false'
+          comment: 'false'

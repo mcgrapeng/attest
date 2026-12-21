@@ -1,0 +1,24 @@
+name: probe uses env
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'tag'
+        required: true
+        default: 'v2.0.1'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      ATTEST_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: mcgrapeng/attest@${{ env.ATTEST_TAG }}
+        with:
+          module: skills/attest/scripts
+          strict: 'false'
+          comment: 'false'

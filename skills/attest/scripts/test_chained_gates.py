@@ -101,6 +101,41 @@ def main() -> int:
     argv = R._insert_coverage_flags(["tsx", "--test", "src/a.test.ts"], ["--cov"])
     expect(argv == ["tsx", "--test", "--cov", "src/a.test.ts"], f"argv 版仍对（{argv}）")
 
+    print("\n覆盖率参数里的模块路径不能变成 shell 语法（命令注入）")
+    # **这个洞是引入 shell 化闸门时带进来的**（2026-12-20）。
+    # flag 里带**模块路径**（--test-coverage-include=<模块路径>/**/*.ts），
+    # 而模块路径可能来自用户给的 --module 参数、也可能来自目标仓库的
+    # **目录名** ⇒ 可以含 shell 元字符。
+    #
+    # 不加引号时，目录名 `src/$(id>PROOF)` 会被 shell 执行 ——
+    # 实测（对照实验）：修复前 PROOF 文件真的被创建出来了。
+    evil = "src/$(id>PROOF)"
+    flags = ["--experimental-test-coverage",
+             f"--test-coverage-include={evil}/**/*.ts"]
+    got = R._insert_coverage_flags_shell("node --test && pnpm run cov", flags)
+    # 判据：**含 shell 元字符的 flag 必须被引号包住**。
+    # 不含元字符的 flag（--experimental-test-coverage）**不需要**引号 ——
+    # shlex.quote 不会给它加（那是正确的：多余的引号没必要）。
+    expect(all(f"'{f}'" in got for f in flags
+               if any(c in f for c in "$`;&|<>")),
+           "含元字符的 flag 被单引号包住")
+    # 引号外的部分不该再出现未加引号的元字符 flag
+    outside = got
+    for f in flags:
+        outside = outside.replace(f"'{f}'", "")
+    expect("$(" not in outside,
+           f"引号外没有命令替换（outside={outside!r}）")
+
+    # **真的跑一次** —— 只看字符串不够：引号对不对，只有执行才知道。
+    marker = tmp / "injected.txt"
+    evil2 = f"src/$(touch {marker})"
+    flags2 = [f"--test-coverage-include={evil2}/**/*.ts"]
+    got2 = R._insert_coverage_flags_shell("true && true", flags2)
+    import subprocess
+    subprocess.run(got2, shell=True, cwd=tmp, capture_output=True, text=True)
+    expect(not marker.exists(),
+           f"命令替换没有真的执行（marker 存在 = 注入成功）")
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} 项失败:")

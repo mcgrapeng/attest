@@ -100,6 +100,39 @@ rules:
       于是判「声明的用途与实际行为不符」。这三者都是 attest 自己的零件，
       声明与工具行为一致。
 
+  # TM1「Shell / Force Command」：扫描器看到 `shell=True` 或 `--force` 就报，
+  # 建议是"别用这些参数"。逐处复核过：
+  #
+  #   · readiness.py 的 `subprocess.run(shell_cmd, shell=True)` ——
+  #     **只在命令含 shell 运算符时**走 shell（单条命令走 argv，不经 shell）。
+  #     命令来自目标仓库自己的 package.json / Makefile，且过 `script_allowed`
+  #     脚本名白名单 ⇒ 等价于人在该仓库里敲这条命令 —— 而 attest 本来就要
+  #     在目标仓库里跑它的测试脚本。
+  #     **注入面已收口**：插进 shell 字符串的覆盖率参数（含模块路径）逐个
+  #     `shlex.quote` —— 模块路径可能来自用户给的 --module 参数或目标仓库的
+  #     目录名，可以含 shell 元字符（实测 `src/$(id>PROOF)` 目录名会在未加引号
+  #     时真的被执行）。回归见 test_chained_gates.py 的「命令注入」那节。
+  #
+  #   · test_chained_gates.py 的 `subprocess.run(got2, shell=True)` ——
+  #     **测试代码本身**：它就是要验证命令注入被堵住 ⇒ 必须真的跑一次 shell，
+  #     否则测的是字符串不是行为。
+  #
+  #   · release.sh 的 `git push --force origin refs/tags/v2` ——
+  #     推**浮动 major tag**（v2）。浮动 tag 的定义就是「指向最新版本」，
+  #     所以它必须可移动。版本 tag（v2.0.2 那种）走的是**不带 --force** 的
+  #     普通 push —— 那一线是不可变的。
+  #
+  # 真正的收口不是这条 allowlist，而是 CI 里那条精确检查
+  # 「生产代码不得整份继承 os.environ」+ 上面的注入回归测试。
+  - id: TM1
+    reason: >-
+      逐处复核过：readiness.py 只在命令含 shell 运算符时走 shell（命令来自目标
+      仓库自己的脚本 + script_allowed 白名单），插进 shell 的覆盖率参数逐个
+      shlex.quote（模块路径可能含 shell 元字符 —— 回归测试见 test_chained_gates.py
+      的「命令注入」那节）；test_chained_gates.py 里的 shell=True 是测试代码本身
+      （验证注入被堵住必须真的跑一次 shell）；release.sh 的 --force 只用于浮动
+      major tag（v2），版本 tag 那条线走的是不带 --force 的普通 push。
+
   # SC8「Skill ships Python bytecode」：扫的是**工作树**，扫到的是两种都不是发布缺陷的东西：
   #   ① 扫描器**自己造的**字节码 —— 它分析 skill 的 Python 模块时用宿主 python import
   #      了它们，import 就把 .pyc 写进了被扫目录，于是它随后报的是自己的脚印

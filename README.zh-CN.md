@@ -384,7 +384,7 @@ python3 ~/.agents/skills/attest/scripts/readiness.py src/auth --repo . \
 
 ## 状态
 
-**在维护中，已发 `v2.0.2`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
+**在维护中，已发 `v2.0.3`。** 判据与 skill 契约仍可能变 —— 但会带着 changelog 条目变，
 不会悄悄变。MIT 许可。
 
 仓库里的每个数字都来自一条你能重跑的命令：**51 / 51** 回归套件、**13 / 13** 黄金 fixture、

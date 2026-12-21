@@ -5,6 +5,53 @@
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-22
+
+**CI 的安全门其实一直没跑。修掉假绿，顺手堵上一个真的命令注入。**
+
+### 为什么
+
+SkillSpector 那个 job **一直是绿的，但扫描一次都没跑过**。
+
+根因不是网络、也不是版本不存在（`skillspector==2.13.8` 在 PyPI 上有）：
+
+```
+ERROR: Ignored the following versions that require a different python version:
+  2.13.8 Requires-Python >=3.12,<3.16
+```
+
+那个 job 钉的是 **Python 3.11** ⇒ pip 装不上 ⇒ 扫描步骤里的
+`if ! command -v skillspector; then exit 0`（跳过并告警）⇒ **绿灯**。
+
+⇒ 安全门形同虚设：扫不扫都绿。
+
+### 改了什么
+
+**修的**
+
+| 修的 | 说明 |
+|---|---|
+| SkillSpector job 的 Python 升到 3.13 | `skillspector` 2.13.x 要求 `>=3.12,<3.16` |
+| 装扫描器不许 `continue-on-error` | 装不上就是没扫。宁可红，也不要"没扫但显示绿" |
+| 扫描步骤装不上时**改为失败** | 原来是 `exit 0`（跳过并告警）。安全门不能"跳过了也算过" |
+
+**堵上的漏洞（扫描真跑起来之后立刻暴露的）**
+
+| 漏洞 | 说明 |
+|---|---|
+| **命令注入**（`readiness.py`） | 覆盖率参数 `--test-coverage-include=<模块路径>/**/*.ts` 被**裸拼进 shell 字符串**。模块路径可能来自用户给的 `--module` 参数、也可能来自目标仓库的**目录名** ⇒ 可以含 shell 元字符。实测：目录名 `src/$(id>PROOF)` 在未加引号时**真的被执行**（对照实验：PROOF 文件被创建出来了）。这是 2.0.0 引入 shell 化闸门时带进来的洞 |
+
+修法：插进 shell 字符串的 flag 逐个 `shlex.quote` —— quote 之后 flag 是**数据**，
+shell 不会解释它里面的 `$(...)` / `;` / `` ` ``。回归测试在
+`test_chained_gates.py` 的「命令注入」那节（**真的跑一次 shell**，只查字符串不够）。
+
+**新增 allowlist 条目**
+
+`TM1`（扫描器看到 `shell=True` / `--force` 就报）—— 逐处复核过：readiness.py 只在
+命令含 shell 运算符时走 shell（命令来自目标仓库自己的脚本 + `script_allowed`
+白名单）；测试里的 `shell=True` 是测试代码本身；`release.sh` 的 `--force` 只用于
+浮动 major tag（版本 tag 那条线走的是不带 `--force` 的普通 push）。
+
 ## [2.0.2] - 2026-12-22
 
 **发版不用再改 workflow 文件了。tag 验证改用浮动 major tag，加了发版脚本。**

@@ -16,6 +16,7 @@ import os
 import ast
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 from collections import Counter
@@ -2567,15 +2568,27 @@ def _insert_coverage_flags_shell(cmd: str, flags: list[str]) -> str:
 
     按 `&&` / `||` / `;` 拆段（不处理引号内的这些字符 —— 仓库脚本里
     极少出现，而拆错了会让命令跑不起来 ⇒ 宁可少插）。
+
+    **插入的 flag 必须逐个 shell-quote**（`shlex.quote`）——
+    flag 里有**模块路径**（`--test-coverage-include=<模块路径>/**/*.ts`），
+    而模块路径可能来自用户给的 `--module` 参数、也可能来自目标仓库的
+    目录名 ⇒ **可以含 shell 元字符**。
+
+    不加引号的话，目录名 `src/x; touch /tmp/pwned` 会让 shell 在
+    `--test-coverage-include=src/x` 之后执行 `touch /tmp/pwned/**/*.ts`
+    ⇒ **命令注入**（2026-12-22 实测：这是引入 shell 化闸门时带进来的洞）。
+
+    quote 之后 flag 是**数据**：shell 不会解释它里面的 `;` / `` ` `` / `$()`。
     """
     parts = re.split(r"(\s*&&\s*|\s*\|\|\s*|\s*;\s*)", cmd)
+    quoted = [shlex.quote(f) for f in flags]
     out: list[str] = []
     for i, part in enumerate(parts):
         # 偶数下标是命令段，奇数下标是分隔符
         if i % 2 == 0 and part.strip():
             seg = part.strip()
             tokens = seg.split(" ")
-            new = _insert_coverage_flags(tokens, flags)
+            new = _insert_coverage_flags(tokens, quoted)
             out.append(" ".join(new))
         else:
             out.append(part)

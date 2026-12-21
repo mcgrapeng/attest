@@ -31,6 +31,13 @@
 #
 # 所以：**tag 引用是好的，只是不能挂在 push 上**。发布新 tag 后手动触发这个
 # workflow 验一遍。
+#
+# 另两条实测结论（都在下面的断言里体现了）：
+#   · `GITHUB_ACTION_PATH` 在 workflow 的普通 `run:` step 里是**空的** ——
+#     它只在 composite action **内部**有效。要看代码在哪，用 `GITHUB_WORKSPACE`。
+#   · composite action 的 step outputs **必须在 action.yml 的 `outputs:` 段声明**
+#     才能被外部读到；不声明的话 `${{ steps.x.outputs.y }}` 是空字符串。
+#     （v2.0.0 那个 tag 里的 action.yml 还没有 outputs 段，所以断言不读它。）
 name: Action tag reference check
 
 on:
@@ -81,13 +88,6 @@ jobs:
             exit 1
           fi
 
-          # **GITHUB_ACTION_PATH 指向的是 checkout 目录**（实测
-          # `/home/runner/work/attest/attest`），不是独立的 tag 检出目录 ——
-          # GitHub 把「同仓库的 action 引用」当作当前仓库的 action 处理。
-          # 所以要判版本，只能看**这个目录里的 git HEAD**。
-          #
-          # checkout 时带上 `ref: v2.0.0` ⇒ HEAD 就是那个 tag 指向的 commit
-          # ⇒ 跑的代码就是**发布出去的那份**。
           # **用 `$GITHUB_WORKSPACE`，不是 `$GITHUB_ACTION_PATH`** ——
           # 后者在 workflow 的普通 `run:` step 里是**空的**（实测
           # `GITHUB_ACTION_PATH=`），它只在 composite action **内部**有效。
@@ -96,12 +96,8 @@ jobs:
           # 为什么是工作区而不是独立的 tag 检出目录：GitHub 把「同仓库的
           # action 引用」当作当前仓库的 action 处理（实测
           # GITHUB_WORKSPACE = /home/runner/work/attest/attest）⇒ 跑的代码
-          # 来自**这个 checkout**。所以 checkout 必须检出 tag 指向的 commit。
-          echo "GITHUB_WORKSPACE=$GITHUB_WORKSPACE"
-          echo "--- 工作区内容 ---"
-          ls -la "$GITHUB_WORKSPACE" 2>&1 | head -12
-          echo "--- references 子目录 ---"
-          ls -la "$GITHUB_WORKSPACE/skills/attest/references/" 2>&1 | head -12
+          # 来自**这个 checkout**。所以 checkout 必须检出 tag 指向的 commit
+          # （上面 `ref: v2.0.0`）⇒ 跑的才是发布出去的那份。
           HEAD_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || echo '')"
           TAG_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse 'v2.0.0^{commit}' 2>/dev/null || echo '')"
           echo "HEAD=$HEAD_SHA  v2.0.0=$TAG_SHA"

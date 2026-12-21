@@ -30,6 +30,21 @@ inputs:
     required: false
     default: "true"
 
+# **composite action 的 step outputs 必须在这里声明**才能被外部读到。
+# 不声明的话 `steps.<id>.outputs.<name>` 永远是空字符串 ——
+# 2026-12-21 实测踩到：用 `uses: owner/repo@tag` 引用时，断言步骤拿
+# `${{ steps.attest.outputs.report_path }}` 读到空值，误判成「action 没产出报告」。
+#
+# 这两个是 action 的**对外契约**：调用方要能拿到报告在哪、attest 给了什么退出码
+# （0 = 无阻塞 / 1 = 有阻塞或关键判据没测到 / 2 = 模块认不出来）。
+outputs:
+  report_path:
+    description: "Path to the generated attest report (in the runner's temp dir)."
+    value: ${{ steps.attest.outputs.report_path }}
+  exit_code:
+    description: "attest's exit code: 0 = no blocking items, 1 = blocking items or a key criterion unmeasured, 2 = module not recognised."
+    value: ${{ steps.attest.outputs.exit_code }}
+
 runs:
   using: composite
   steps:

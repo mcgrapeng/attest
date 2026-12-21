@@ -59,9 +59,19 @@ jobs:
 
       - name: "断言 —— 跑的是 tag 里的代码，不是当前 checkout"
         run: |
-          REPORT="${{ steps.attest.outputs.report_path }}"
+          # **不读 `${{ steps.attest.outputs.report_path }}`** —— 读不到。
+          #
+          # composite action 的 outputs 必须先在 action.yml 的 `outputs:` 段声明，
+          # 否则外部读到的是空字符串。而 **v2.0.0 那个 tag 里的 action.yml
+          # 没有 outputs 段**（2026-12-21 加的）⇒ 用 tag 引用时拿不到。
+          #
+          # 报告路径是**约定好的**（action.yml 里写死 `$RUNNER_TEMP/attest-report.txt`），
+          # 直接读它 —— 这样断言对**任何已发布的 tag** 都成立，不依赖那个版本
+          # 有没有 outputs 段。
+          REPORT="$RUNNER_TEMP/attest-report.txt"
           if [ ! -s "$REPORT" ]; then
             echo "::error::tag 引用没有产出报告（$REPORT 为空）"
+            ls -la "$RUNNER_TEMP" 2>&1 | head -10
             exit 1
           fi
           # 判别看**代码结构**，不看报告措辞 —— 报告的四档格式 v0.1.x 就有了，

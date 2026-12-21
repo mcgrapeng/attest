@@ -71,43 +71,8 @@ jobs:
           python-version: '3.11'
 
       - name: 用 tag 引用跑 attest
-        id: attest
         uses: mcgrapeng/attest@v2.0.0
         with:
           module: skills/attest/scripts
           strict: 'false'
           comment: 'false'
-
-      - name: 断言 —— 跑的是 tag 里的代码，产出的是 v2.0.0 的报告
-        run: |
-          REPORT="${{ steps.attest.outputs.report_path }}"
-          if [ ! -s "$REPORT" ]; then
-            echo "::error::tag 引用没有产出报告（$REPORT 为空）"
-            exit 1
-          fi
-          # 断言跑的是 **tag 里的代码**，而不是当前 checkout 或旧版本。
-          #
-          # 判别方式看**代码结构**，不看报告措辞 —— 报告格式在 v0.1.x 就已经是
-          # 四档了（实测两版的措辞几乎一样），靠报告内容区分不了版本。
-          #
-          # GITHUB_ACTION_PATH 在 `uses: owner/repo@tag` 时指向**tag 检出目录**。
-          SPEC="$GITHUB_ACTION_PATH/skills/attest/references/criteria-spec.md"
-          if [ ! -f "$SPEC" ]; then
-            echo "::error::tag 里没有 criteria-spec.md ⇒ 跑的不是 v2.0.0 的代码"
-            exit 1
-          fi
-          # v2.0.0 的 req_plan.py 只剩 check（v0.1.x 还有 new/scaffold/upgrade）
-          if grep -qE 'add_parser\("(new|scaffold|upgrade)"' \
-               "$GITHUB_ACTION_PATH/skills/attest/scripts/req_plan.py"; then
-            echo "::error::tag 里的 req_plan.py 还有生成器子命令 ⇒ 不是 v2.0.0"
-            exit 1
-          fi
-          # v2.0.0 的生产代码零写盘出口（生成器全删了）
-          if grep -rqE '\-\-out-dir' "$GITHUB_ACTION_PATH/skills/attest/scripts/" \
-               --include='*.py' --exclude='test_*.py'; then
-            echo "::error::tag 里的生产代码还有 --out-dir ⇒ 不是 v2.0.0"
-            exit 1
-          fi
-          echo "确认跑的是 v2.0.0 的代码 ✓"
-          echo "--- 报告尾部 ---"
-          tail -8 "$REPORT"

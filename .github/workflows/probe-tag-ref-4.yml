@@ -1,0 +1,30 @@
+name: probe tag ref 4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-action-job:
+    name: 用 uses: ./ 的 job
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: ./
+        with:
+          module: skills/attest/scripts
+          strict: 'false'
+          comment: 'false'
+
+  tagged-job:
+    name: 用 tag 引用的 job（与上面同一个 workflow）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: mcgrapeng/attest@v2.0.0
+        with:
+          module: skills/attest/scripts
+          strict: 'false'
+          comment: 'false'

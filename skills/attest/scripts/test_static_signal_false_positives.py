@@ -255,6 +255,94 @@ def test_recommended_tools_are_declared() -> None:
            f"每条判据都有说法：替代工具或 attest 自己的机制（漏：{sorted(missing)}）")
 
 
+def test_pytest_cannot_import_is_not_green() -> None:
+    """pytest 收集崩了 ⇒ 判不了，绝不判「测试全绿」。
+
+    2026-12-29 在 pallets/click 上实测到：`run_python_coverage` 把
+    「pytest 没跑起来（ModuleNotFoundError…）」放在第 4 位（note），前三位
+    是 ({}, [], [])；调用方按 (cov, failed, setup, raw) 解包 ⇒ setup 是空
+    列表 ⇒ `check_tests_green` 看不到 setup 报错 ⇒ **pass**。
+    click 的 31000 个用例一个都没选中，报告却说「✓ 测试全绿」。
+    """
+    print("\npytest 没跑起来 ⇒ 不能判绿")
+    root = Path(tempfile.mkdtemp())
+    _healthy_py_repo(root, (
+        'import sys, os\n'
+        'sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))\n'
+        'from pkg.a import add\n'
+        'def test_boom():\n'
+        '    assert add(1, 2) == 3\n'
+    ))
+    # **conftest 导入失败** —— click 的现场原样复现：pytest 在加载 conftest 时
+    # 就退了，输出里连一行 `ERROR …` 都没有（`ERROR`/`failed` 两个列表都是
+    # 空的），只有 note 说「pytest 没跑起来」。这正是那条假绿的入口。
+    _write(root / "tests" / "conftest.py",
+           "import a_package_that_does_not_exist  # noqa: F401\n")
+    r = _run("src/pkg", "--repo", str(root), "--json")
+    data = json.loads(r.stdout)
+    c = next(c for c in data["checks"] if c["key"] == "tests-green")
+    # 测试文件**找到了**（不是 no-tests 那条路）⇒ 只能是"跑不起来"这一档
+    expect("没有找到任何测试文件" not in c["detail"],
+           f"不是「没找到测试文件」那条路（实际 {c['detail'][:60]}）")
+    expect(c["status"] != "pass",
+           f"收集就崩了，不能判 pass（实际 {c['status']}：{c['detail'][:60]}）")
+    expect(c["status"] in ("skipped", "untested"),
+           f"判「未实测」而不是「红」（实际 {c['status']}）")
+    expect(r.returncode == 1,
+           f"关键判据没测到 ⇒ 退出码 1（实际 {r.returncode}）")
+
+
+def test_flat_layout_gets_measured() -> None:
+    """flat 布局（没有 `__.init__.py`）也要真测 —— 不是直接退出。
+
+    2026-12-29 在 attest 自己身上踩到：生产脚本直接躺在 `skills/attest/scripts/`
+    （没有 `__init__.py`）⇒ `python_package_dir` 返回 None ⇒ 覆盖率车道整条
+    退出 ⇒ **测试一个都没跑**，而 `_tests_ran` 因存在 gate 脚本又返回 True
+    ⇒ 「✓ 测试全绿」是假绿。
+    """
+    print("\nflat 布局：没有 __init__.py 也要实测")
+    root = Path(tempfile.mkdtemp())
+    _write(root / "pyproject.toml",
+           '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+    _write(root / "lib" / "mod.py", "def add(x, y):\n    return x + y\n")
+    _write(root / "tests" / "test_mod.py",
+           'import sys, os\n'
+           'sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))\n'
+           'from mod import add\n'
+           'def test_add():\n'
+           '    assert add(1, 2) == 3\n')
+    r = _run("lib", "--repo", str(root), "--json")
+    data = json.loads(r.stdout)
+    cov = next(c for c in data["checks"] if c["key"] == "coverage")
+    expect("没认出 Python 包目录" not in (cov.get("detail") or ""),
+           f"flat 布局不再说「没认出包目录」（实际 {cov.get('detail','')[:60]}）")
+    tg = next(c for c in data["checks"] if c["key"] == "tests-green")
+    expect(tg["status"] == "pass",
+           f"测试真跑了并判绿（实际 {tg['status']}：{tg['detail'][:60]}）")
+
+
+def test_threshold_comes_from_root_only() -> None:
+    """仓库的覆盖率阈值只从**仓库根**读，不从 fixtures 里读。
+
+    2026-12-29：`repo_coverage_threshold` 用 `root.rglob("pyproject.toml")`
+    ⇒ 把 attest 自己 `fixtures/python-repo/pyproject.toml` 的 `fail_under = 80`
+    当成了 attest 自己的门槛 ⇒ 覆盖率判据拿 80% 判它自己（48%）⇒ 硬阻塞。
+    """
+    print("\n覆盖率阈值：只认仓库根那一份")
+    root = Path(tempfile.mkdtemp())
+    _write(root / "a.py", "x = 1\n")
+    expect(R.repo_coverage_threshold(root) == (None, None),
+           f"没有 pyproject ⇒ 没有阈值（实际 {R.repo_coverage_threshold(root)}）")
+    _write(root / "fixtures" / "demo" / "pyproject.toml",
+           "[tool.coverage.report]\nfail_under = 80\n")
+    expect(R.repo_coverage_threshold(root) == (None, None),
+           f"子目录夹具里的阈值不算（实际 {R.repo_coverage_threshold(root)}）")
+    _write(root / "pyproject.toml",
+           "[tool.coverage.report]\nfail_under = 65\n")
+    expect(R.repo_coverage_threshold(root) == (65.0, None),
+           f"根目录那份才算（实际 {R.repo_coverage_threshold(root)}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -266,6 +354,9 @@ def main() -> int:
     test_static_signal_fail_does_not_block()
     test_progress_goes_to_stderr_only()
     test_recommended_tools_are_declared()
+    test_pytest_cannot_import_is_not_green()
+    test_flat_layout_gets_measured()
+    test_threshold_comes_from_root_only()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} 项失败：")

@@ -2537,9 +2537,21 @@ def repo_coverage_threshold(root: Path) -> tuple[float | None, float | None]:
         import tomllib
     except ModuleNotFoundError:
         return (None, None)
-    for pj in sorted(root.rglob("pyproject.toml")):
+    # **只看仓库根那一份**（2026-12-29 在 attest 自己身上踩到）：
+    # 原来 `root.rglob("pyproject.toml")` 把**测试夹具**也算进来了 ——
+    # `fixtures/python-repo/pyproject.toml` 有 `fail_under = 80`，于是
+    # attest 把自己 fixture 的门槛当成了自己的门槛 ⇒ 覆盖率判据拿 80%
+    # 判它自己（48%）⇒ 硬阻塞、退出码 1。仓库的阈值只能来自仓库**自己的**
+    # 配置：根目录那份，以及根目录下 `*.toml` 里的 `[tool.coverage]`。
+    cands = [root / "pyproject.toml"] + [
+        root / "setup.cfg", root / "tox.ini"]
+    for pj in cands:
+        if not pj.is_file():
+            continue
         if any(part in SKIP_DIRS for part in pj.parts):
             continue
+        if pj.name != "pyproject.toml":
+            continue          # 只有 pyproject 是 TOML；ini 里的阈值不走这条路
         try:
             data = tomllib.loads(pj.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
@@ -3986,11 +3998,31 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
     if not exe:
         return {}, [], [], "没找到 pytest（.venv/bin/pytest 或 PATH 上的 pytest）"
     pkg = python_package_dir(m)
-    if not pkg:
+    # **flat 布局也要能测**（2026-12-29 在 attest 自己身上踩到）：
+    # `src/<pkg>/__init__.py` 那套只覆盖 src 布局。attest 的生产脚本直接躺在
+    # `skills/attest/scripts/` 里（没有 `__init__.py`）⇒ 之前这里直接返回
+    # 「没认出 Python 包目录」⇒ 覆盖率车道整条退出 ⇒ **测试一个都没跑**，
+    # 而 `_tests_ran` 又因为存在 gate 脚本返回 True ⇒ 「✓ 测试全绿」是假绿。
+    # flat 布局下 `--cov=<目录>` 照样能给逐文件覆盖率。
+    cov_target = pkg.name if pkg else None
+    if pkg is None:
+        try:
+            rel = m.base.resolve().relative_to(root.resolve())
+        except ValueError:
+            rel = None
+        if rel is not None and any(
+                q.suffix in (".py", ".pyi") for q in
+                [m.base] + list(m.base.glob("*.py"))):  # 目录本身有 .py
+            # **路径形式，不是点号形式**：flat 布局的目录不是 Python 包
+            # （没有 `__init__.py`）⇒ `--cov=skills.attest.scripts` 报
+            # "Module was never imported"、什么都不采；`--cov=skills/attest/scripts`
+            # 按路径才采得到（实测 69 个文件）。
+            cov_target = rel.as_posix() or m.base.name
+    if not cov_target:
         return {}, [], [], "没认出 Python 包目录（src/<pkg>/__init__.py）"
     import tempfile
     out_dir = tempfile.mkdtemp(prefix="pycov-")
-    cmd = [exe, f"--cov={pkg.name}", f"--cov-report=json:{out_dir}/cov.json",
+    cmd = [exe, f"--cov={cov_target}", f"--cov-report=json:{out_dir}/cov.json",
            "-q"]
     # **只跑与本模块相关的测试文件**（Culprit 实测：跑全量 113 个文件要
     # ~50 分钟，本机根本跑不完 ⇒ 报告拿不到任何东西）。
@@ -4063,7 +4095,7 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
             "uncovered": set(missing),
         }
     if partial:
-        note = (f"pytest-cov 实跑（{pkg.name}，只跑本模块的 {len(mod_tests)} 个"
+        note = (f"pytest-cov 实跑（{cov_target}，只跑本模块的 {len(mod_tests)} 个"
                 f"测试文件 ⇒ 这是**模块级**覆盖率，不是全仓；仓库自己的"
                 f"全仓门槛这次不适用）")
     else:
@@ -5933,12 +5965,23 @@ def run_readiness(args) -> int:
         # `run_python_coverage` 认 pytest-cov 的输出，也走整包（一次进程）。
         if m.lang == "py" and not _python_has_own_coverage_gate(m, root):
             cov_, failed_, setup_, raw_ = run_python_coverage(m, root)
+            # **车道没跑起来 ≠ 测试全绿**（2026-12-29 在 pallets/click 上实测
+            # 踩到）：`run_python_coverage` 把"pytest 没跑起来（ModuleNotFound
+            # Error…）⇒ 没有覆盖率报告"放在**第 4 位**（note），前三位是
+            # `({}, [], [])`。调用方按 (cov, failed, setup, raw) 解包 ⇒
+            # setup 是空列表 ⇒ `check_tests_green` 看不到任何 setup 报错 ⇒
+            # 判 **pass**。实测 click：pytest 收集阶段崩了（31000 个用例一个
+            # 都没选中），报告却说「✓ 测试全绿 — 没有失败用例」。
+            if not cov_ and not setup_ and raw_:
+                setup_ = [raw_]
             return cov_, failed_, setup_, raw_, []
         if gate_scripts:
             cov_, failed_, setup_, notes_ = run_gates(m, gate_scripts)
             return cov_, failed_, setup_, "", notes_
         if m.lang == "py":
             cov_, failed_, setup_, raw_ = run_python_coverage(m, root)
+            if not cov_ and not setup_ and raw_:
+                setup_ = [raw_]
             return cov_, failed_, setup_, raw_, []
         cov_, failed_, setup_, raw_ = run_coverage(
             m, include_itest=args.include_itest)

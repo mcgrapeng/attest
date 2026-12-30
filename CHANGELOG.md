@@ -53,6 +53,37 @@ $ python3 skills/attest/scripts/readiness.py skills/attest/scripts --repo .
 - 回归：`test_static_signal_false_positives.py`（四条误报各一个最小复现 +
   「真写库/真 milvus/真第三方/真阻塞仍然 FAIL」的反向用例）。
 
+### 修（第三方仓库实测暴露的三处假绿）
+
+拿 pallets/click（17k star，74 个测试文件）跑了一遍 `readiness.py`，
+抓出三处 fixture 抓不到的假绿：
+
+1. **pytest 收集崩了却报「测试全绿」**（click 实测）。`run_python_coverage`
+   把「pytest 没跑起来（ModuleNotFoundError…）」放在返回值第 4 位，前三位是
+   `({}, [], [])`；调用方按 `(cov, failed, setup, raw)` 解包 ⇒ `setup` 是空
+   列表 ⇒ `check_tests_green` 看不到任何 setup 报错 ⇒ **pass**。click 的
+   31000 个用例一个都没选中（conftest 导入失败），报告却说「✓ 测试全绿 —
+   没有失败用例」。修：车道没跑起来（`cov` 与 `setup` 皆空、`raw` 有内容）时
+   把 `raw` 当成 setup 报错传下去 ⇒ 判「未实测」而不是「通过」。
+2. **flat 布局（没有 `src/<pkg>/__init__.py`）整条覆盖率车道退出**。
+   attest 自己就是 flat 布局 ⇒ 一直没在自身上真正测过：覆盖率车道返回
+   「没认出 Python 包目录」⇒ 测试一个都没跑，而 `_tests_ran` 因存在 gate
+   脚本又返回 True ⇒ 又一个假绿。修：flat 布局用**路径形式**的
+   `--cov=<目录>`（`--cov=skills.attest.scripts` 报 "Module was never
+   imported"，按路径才采得到）。
+3. **覆盖率阈值从 fixtures 里读**。`repo_coverage_threshold` 用
+   `root.rglob("pyproject.toml")` ⇒ 把 attest 自己
+   `fixtures/python-repo/pyproject.toml` 的 `fail_under = 80` 当成自己的
+   门槛 ⇒ 拿 80% 判 attest 自己（48%）⇒ 硬阻塞、退出码 1。修：只读仓库根
+   那一份。
+
+连带：`test_fault_patches.py`、`test_req_plan_r11.py`、`test_req_plan_r12.py`
+三个**脚本式**测试文件加 `__test__ = False` —— 它们是
+`python3 test_xxx.py` 跑的，pytest 会把导入的生产函数
+（`test_case_names(root, path)`）与带 `url`/`port` 参数的辅助函数误收成
+用例，报「fixture 'url' not found」（30 个 error）。加上后 pytest 干净：
+270 passed / 0 errors。
+
 ### 新增（定位对齐：17 条判据有更好的现成工具）
 
 2026-12-29 的审计结论一句话：**25 条判据里只有 3 条机制是 attest 自己的**

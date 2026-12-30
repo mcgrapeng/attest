@@ -5,6 +5,14 @@
 """
 from __future__ import annotations
 
+# **这不是 pytest 用例文件**（2026-12-29）：本文件是脚本式的 ——
+# `python3 test_xxx.py` 从 main() 里带参数调这些函数。pytest 会把导入的
+# 生产函数（`test_case_names(root, path)`）与带 `url` / `port` 参数的辅助
+# 函数误收成用例，报「fixture 'url' not found」。加上这行让 pytest 跳过本
+# 模块，脚本入口不变。
+__test__ = False
+
+
 import os
 import shutil
 import sys

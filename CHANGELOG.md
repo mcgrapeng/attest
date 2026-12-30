@@ -3,7 +3,7 @@
 本文件记 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式，
 版本号用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.1.0] - 2026-12-31
 
 **把 attest 跑在它自己身上 —— 抓出四条静态信号的误报，顺手把「阻塞」交还给规范。**
 

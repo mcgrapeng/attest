@@ -138,7 +138,7 @@ direction. Confirm or correct before new visual work.*
   evidence kinds, the language matrix.
 - **Absences future work must not fabricate:** no user count, no testimonials,
   no named adopters, no benchmark numbers, no production-readiness claim.
-  The repository is at v2.0.3 with 5 stars on GitHub; no third-party
+  The repository is at v2.1.0 with 5 stars on GitHub; no third-party
   repository has adopted it yet.
 
 ## Product Principles

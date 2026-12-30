@@ -50,6 +50,39 @@
 这张表由回归测试对着代码校验：中文名必须等于工具实际打印的判据名，英文名必须等于
 英文 README 表里那一列 —— 改了工具的判据名而不改这里，测试就会红。
 
+## 17 条判据有更好的现成工具
+
+这 25 条里，**只有 3 条机制是 attest 独有的**：钉必须指向真实存在的用例、
+判定点双向反推对账、以及「定点破坏源码后只跑被钉住的那一个用例」的区分力验证。
+
+剩下的每一条，都有一个高 star、有人在维护的开源工具做得比 attest 准。attest 的
+版本是**正则 + 词频级的弱信号** —— 它能提醒你，不能给你保证。报告里因此单开一节
+「这些判据有更好的现成工具」并点名那个工具，用 `--json` 时在顶层
+`recommended_tools` 里给出同一张映射。
+
+- 测试全绿 — 你的 CI（任何测试运行器）
+- 测试结果可复现 — pytest-rerunfailures · trunk flaky tests · BuildPulse
+- 失败信息可定位 — pytest -q / node --test 自己的失败输出
+- 测试卫生（不留残留、不靠 sleep） — smell-check（Agent Skill）· test-smells
+- 核心逻辑测试到位 — coverage.py · c8 · Codecov · Sonar
+- 导出的逻辑都有测试 — knip（JS/TS）· vulture（Python）
+- 测试能发现缺陷 — Stryker（JS/.NET）· PIT（Java）· mutmut（Python）· Infection（PHP）
+- 表结构基本合规 — squawk（PostgreSQL 迁移 lint）
+- 向量集合属性自洽 — Milvus 自己的 describe_collection + 你的迁移脚本校验
+- 数据流一致（跨存储对账） — great_expectations · soda-core
+- 数据准确（基线对拍） — great_expectations · soda-core
+- 使用主流开源库 — 你的包管理器 · deps.dev
+- 计划与机器推导对齐 — strictdoc · doorstop · openfasttrace · rtmx
+- 错误路径从未被测试触达 — coverage.py --branch · c8 --branches
+- 错误处理缺可观测性 — 你的日志/追踪方案（OpenTelemetry 等）
+- 依赖故障可容忍 — chaostoolkit · 你 CI 里的故障注入
+- 故障行为有断言 — chaostoolkit · 你 CI 里的故障注入
+- 故障后无半成品状态 — chaostoolkit · 你 CI 里的故障注入
+
+六条**没有直接替代**、但同样只是词频级弱信号的：`decision-coverage`、
+`invariant-coverage`、`extensibility`、`no-wheels`、`oracle`。它们留在表里是因为
+没有更准的工具可指，**不是**因为它们判得准 —— 读报告时按提醒看待。
+
 ## 存储类模块：数据流自身要审出来
 
 模块碰了 PG 之外的存储（向量库、对象存储、消息队列），交付判定要覆盖**数据本身**，

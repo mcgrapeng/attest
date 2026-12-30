@@ -239,6 +239,16 @@ names for the same 25, one-to-one (the mapping is in
 means attest ran something; **static signal** means it read the source, and a
 static signal can never carry a pass on its own.
 
+**Seventeen of the 25 have a better tool already.** Only three mechanisms here
+are attest's own: a pin must point at a case that exists, reconciliation of the
+plan's decision points against the ones derived from the code in both
+directions, and breaking the source at a pinned point to see whether the pinned
+case kills it. For the rest — test health, coverage, mutation testing, schema
+lint, cross-store reconciliation, requirement tracing — the report names the
+mature tool that does it properly. attest's version is a regex-and-word-count
+signal: it can warn you, it cannot promise you anything. The report prints that
+list too, and `--json` carries it as `recommended_tools`.
+
 The last three criteria are one mechanism seen from three sides: **reconciliation
 in both directions**, between the plan and the code, and between the decision
 points and the invariants. Each side of each reconciliation is written by one

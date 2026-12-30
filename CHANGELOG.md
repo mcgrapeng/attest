@@ -53,6 +53,30 @@ $ python3 skills/attest/scripts/readiness.py skills/attest/scripts --repo .
 - 回归：`test_static_signal_false_positives.py`（四条误报各一个最小复现 +
   「真写库/真 milvus/真第三方/真阻塞仍然 FAIL」的反向用例）。
 
+### 新增（定位对齐：17 条判据有更好的现成工具）
+
+2026-12-29 的审计结论一句话：**25 条判据里只有 3 条机制是 attest 自己的**
+（钉指向真实用例、判定点双向反推对账、定点破坏源码后只跑被钉住的那个用例）。
+其余每条都有高 star、有人在维护的开源工具做得更准 —— attest 的版本是正则加
+词频级的弱信号。
+
+改成「降级 + 说明」，**不删代码、不动 ID、不改契约**：
+
+- 报告新增一节「这些判据有更好的现成工具」，逐条点名：`test-strength` →
+  Stryker/PIT/mutmut/Infection，`schema` → squawk，`data-flow`/`data-accuracy`
+  → great_expectations/soda-core，`uncovered-exports` → knip/vulture，
+  `plan-alignment` → strictdoc/doorstop/openfasttrace/rtmx，`hygiene` →
+  smell-check/test-smells，故障三条 → chaostoolkit，等等（共 18 条）。
+- `--json` 顶层加 `recommended_tools`（映射同样内容，供 CI 决定「这条要不要自己
+  跑一个真工具」）。
+- 每条判据行尾也标了「（现成工具：…）」，单看一行就知道去哪找更准的。
+- 六条既无直接替代、也只是词频级弱信号的（`decision-coverage`、
+  `invariant-coverage`、`extensibility`、`no-wheels`、`oracle`）留在表里，
+  文档明说「留在表里不是因为判得准，是因为没有更准的工具可指」。
+- `references/criteria.md` 新增「17 条判据有更好的现成工具」一节；
+  `references/criteria-spec.md` 开头写明实现**必须**点名替代工具；
+  两份 README 的「25 条判据」段落加上同一句诚实边界。
+
 ### 新增（性能与可达性）
 
 - **进度打到 stderr**：三条车道各印进度 —— 仓库自己的覆盖率闸门

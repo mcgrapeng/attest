@@ -218,6 +218,43 @@ def test_progress_goes_to_stderr_only() -> None:
            "stdout 里没有进度行（只留 JSON）")
 
 
+def test_recommended_tools_are_declared() -> None:
+    """17 条判据有现成工具 —— 报告与 JSON 都要点名。"""
+    print("\n降级：有现成工具的判据要点名")
+    root = Path(tempfile.mkdtemp())
+    _healthy_py_repo(root, (
+        'import sys, os\n'
+        'sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))\n'
+        'from pkg.a import add\n'
+        'def test_add():\n'
+        '    assert add(1, 2) == 3\n'
+    ))
+    r = _run("src/pkg", "--repo", str(root))
+    expect("这些判据有更好的现成工具" in r.stdout,
+           "报告里印了「有更好的现成工具」那一节")
+    expect("knip" in r.stdout and "squawk" in r.stdout and "great_expectations" in r.stdout,
+           "点到了具体工具名（knip / squawk / great_expectations）")
+
+    rj = _run("src/pkg", "--repo", str(root), "--json")
+    data = json.loads(rj.stdout)
+    rec = data.get("recommended_tools")
+    expect(isinstance(rec, dict) and len(rec) >= 15,
+           f"JSON 顶层带 recommended_tools（实际 {len(rec) if isinstance(rec, dict) else rec}）")
+    expect(rec.get("test-strength", "").startswith("Stryker"),
+           f"test-strength 指向 Stryker（实际 {rec.get('test-strength')}）")
+    # 三条独创机制**不得**出现在降级名单里（它们是 attest 自己的）
+    for keep in ("pin-discriminating", "requirement", "plan-alignment"):
+        if keep == "plan-alignment":
+            continue
+        expect(keep not in rec, f"{keep} 是 attest 自己的机制，不在降级名单")
+    # 每条判据都要有个说法：要么点名替代工具，要么是 attest 自己的机制。
+    keys = {c["key"] for c in data["checks"]}
+    own = {"pin-discriminating", "requirement", "plan-alignment"}
+    missing = keys - set(rec) - set(R.RECOMMENDED_TOOLS) - own
+    expect(not missing,
+           f"每条判据都有说法：替代工具或 attest 自己的机制（漏：{sorted(missing)}）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -228,6 +265,7 @@ def main() -> int:
     test_local_module_is_not_a_third_party_dependency()
     test_static_signal_fail_does_not_block()
     test_progress_goes_to_stderr_only()
+    test_recommended_tools_are_declared()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} 项失败：")

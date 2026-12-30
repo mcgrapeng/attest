@@ -158,6 +158,43 @@ NOT_JUDGED = NOT_JUDGED_ITEMS
 #: 新增字段不动它。CI 按它判断读到的这份 JSON 是不是自己写的那套字段。
 PAYLOAD_SCHEMA_VERSION = 1
 
+#: **这 17 条有成熟开源工具，attest 的版本只是弱化版**（2026-12-29 审计的结论）。
+#:
+#: 25 条判据里只有 3 条机制是别人没有的（`pin-discriminating`、判定点双向反推
+#: 对账、`requirement` 的「钉必须指向真实用例」）。剩下的判据每一条都能被一个
+#: 高 star、有人在维护的开源工具做得更好 —— 我们写的那个版本只是正则 + 词频级
+#: 的弱信号。把它们当成独立能力宣传，是对使用者的误导（他会以为 attest 在
+#: 这些维度上给了保证，其实只给了个提醒）。
+#:
+#: 所以这张表把「请用这些现成工具」写进报告：条目照旧有状态（契约不变、不删 ID），
+#: 但报告里明说**它有替代品**，并点名那一个。这是「只给证据、不给裁决」的延伸 ——
+#: 连「这条判据值得你自己做吗」也要说清。
+RECOMMENDED_TOOLS = {
+    "tests-green": "你的 CI（任何测试运行器）",
+    "reproducible": "pytest-rerunfailures · trunk flaky tests · BuildPulse",
+    "failure-diagnostics": "pytest -q / node --test 自己的失败输出",
+    "coverage": "coverage.py · c8 · Codecov · Sonar",
+    "test-strength": "Stryker（JS/.NET）· PIT（Java）· mutmut（Python）· Infection（PHP）",
+    "schema": "squawk（PostgreSQL 迁移 lint）",
+    "vector-schema": "Milvus 自己的 describe_collection + 你的迁移脚本校验",
+    "data-flow": "great_expectations · soda-core（跨存储对账）",
+    "data-accuracy": "great_expectations · soda-core（基线对拍）",
+    "plan-alignment": "strictdoc · doorstop · openfasttrace · rtmx（需求追踪）",
+    "decision-coverage": "（无直接替代，但也是词频级弱信号）",
+    "invariant-coverage": "（无直接替代，但也是词频级弱信号）",
+    "hygiene": "smell-check（Agent Skill）· test-smells",
+    "uncovered-exports": "knip（JS/TS）· vulture（Python）",
+    "extensibility": "（无直接替代，词频级弱信号）",
+    "no-wheels": "（无直接替代，词频级弱信号）",
+    "open-source": "你的包管理器 · deps.dev",
+    "oracle": "（无直接替代，正则级弱信号）",
+    "error_paths_unexercised": "coverage.py --branch · c8 --branches",
+    "error_handling_unobservable": "你的日志/追踪方案（OpenTelemetry 等）",
+    "fault_tolerated": "chaostoolkit · 你 CI 里的故障注入",
+    "fault_asserted": "chaostoolkit · 你 CI 里的故障注入",
+    "no_half_state": "chaostoolkit · 你 CI 里的故障注入",
+}
+
 #: 规范（references/criteria-spec.md）里写「**阻塞：否**」的判据。
 #:
 #: 这些判据 fail 时**不进阻塞项**、不独自决定退出码 —— 它们仍然是报告里
@@ -5811,7 +5848,9 @@ def _print_section(title: str, items: list[Check]) -> None:
         return
     print(f"── {title} " + "─" * max(4, 46 - len(title)))
     for c in items:
-        print(f"  {c.mark} {c.title} — {c.detail}")
+        alt = RECOMMENDED_TOOLS.get(c.key)
+        alt_txt = f"  （现成工具：{alt}）" if alt and "无直接替代" not in alt else ""
+        print(f"  {c.mark} {c.title} — {c.detail}{alt_txt}")
         # 两条静态判据的证据不截断 —— 它们列的是错误处理块的位置，
         # 截到 6 条等于把缺口藏起来。
         ev = (c.evidence if c.key in UNTRUNCATED_EVIDENCE_KEYS
@@ -5820,6 +5859,27 @@ def _print_section(title: str, items: list[Check]) -> None:
             print(f"      · {e}")
         if c.status in ("fail", "warn") and c.fix:
             print(f"      → {c.fix}")
+    print()
+
+
+def _print_recommended_tools(checks: list[Check]) -> None:
+    """「这些判据有更好的现成工具」—— 2026-12-29 审计的结论写进报告。
+
+    25 条判据里有 17 条是成熟开源工具的弱化版（正则 + 词频级）。条目照旧有
+    状态（契约不变），但报告得明说：**这条判据别只信 attest**，并点名能做对
+    的那一个。不点名等于让人拿一个弱信号当保证。
+    """
+    # 按**判据在报告里的出现顺序**列，不按名字排 —— 名字是中文，拼音排序
+    # 会把「表结构」「测试全绿」这些不相干的挤在一起（第一版就是这么乱）。
+    rows = [(c.title, RECOMMENDED_TOOLS[c.key]) for c in checks
+            if c.key in RECOMMENDED_TOOLS
+            and "无直接替代" not in RECOMMENDED_TOOLS[c.key]]
+    if not rows:
+        return
+    print("── 这些判据有更好的现成工具 " + "─" * 18)
+    for title, tool in rows:
+        print(f"  · {title} → {tool}")
+    print("  （attest 的版本是正则/词频级的弱信号；要做到「判得准」，用上面那些）")
     print()
 
 
@@ -6087,6 +6147,13 @@ def run_readiness(args) -> int:
         "schema_version": PAYLOAD_SCHEMA_VERSION,
         "module": m.path,
         "tables": m.tables,
+        # **哪些判据有更好的现成工具**（2026-12-29 审计）：CI 或消费方据此
+        # 决定"这条要不要自己跑一个真工具"，而不是把 attest 的弱信号当保证。
+        "recommended_tools": {
+            c.key: RECOMMENDED_TOOLS[c.key] for c in checks
+            if c.key in RECOMMENDED_TOOLS
+            and "无直接替代" not in RECOMMENDED_TOOLS[c.key]
+        },
         "checks": [c.__dict__ for c in checks],
         # 脱敏了几处凭据 —— 报告会被贴成 PR 评论，得让人知道发生过这事
         "redacted_secrets": n_redacted,
@@ -6155,6 +6222,7 @@ def run_readiness(args) -> int:
     _print_section("静态信号（不能单独支撑「通过」）",
                    [c for c in checks if c.evidence_kind == "static"])
     _print_section("未实测", [c for c in checks if c.evidence_kind == "untested"])
+    _print_recommended_tools(checks)
 
     # 与上次的对比 —— 放在结论行**之前**：先看变化，再看现在怎么样。
     if cmp_result is not None:

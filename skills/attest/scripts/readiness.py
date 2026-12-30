@@ -933,7 +933,14 @@ def run_gates(m: Module, gates: list[tuple[Path, str, str]],
     failed: list[str] = []
     setup_errors: list[str] = []
     notes: list[str] = []
-    for ws, name, cmd in gates:
+    total = len(gates)
+    for i, (ws, name, cmd) in enumerate(gates, 1):
+        # **进度走 stderr**（2026-12-29）：大仓库上每条闸门要跑几分钟，
+        # 原来整个过程一个字都不印 —— 240 秒超时、零输出，不知道卡在哪
+        # （lumen 的 agent-memory 实测）。stdout 留给报告正文/JSON，
+        # 进度走 stderr 才不弄坏 `--json` 的消费方。
+        if total > 1:
+            print(f"  [{i}/{total}] {name} …", file=sys.stderr, flush=True)
         code, out, _ = run_gate(ws, name, cmd, timeout=timeout)
         rows = _parse_cov_rows(out)
         if rows:
@@ -1139,7 +1146,11 @@ def run_itest_lane(m: Module, scripts: list[tuple[Path, str, str]],
     notes: list[str] = []
     base = str(m.base.relative_to(m.workspace)) if m.workspace else m.path
     inc = coverage_flags(m, base, "node")
-    for ws, name, cmd in scripts:
+    total = len(scripts)
+    for i, (ws, name, cmd) in enumerate(scripts, 1):
+        if total > 1:
+            print(f"  真后端车道 [{i}/{total}] {name} …", file=sys.stderr,
+                  flush=True)
         code, out, _ = run_gate(ws, name, cmd, extra=inc, timeout=timeout)
         rows = _parse_cov_rows(out)
         if rows:
@@ -1203,7 +1214,7 @@ def run_coverage(m: Module, timeout: int = 120,
     # 逐个测试文件跑：各自独立进程 ⇒ node 的覆盖率合并不竞争 ⇒ 数字确定。
     # 整包并发跑在用了 mock.module() 的项目里，合并会竞态（同样的命令能跑出
     # 7% 和 59% 两个覆盖率）—— 一个会随机变的数字不能用来判交付。
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed as _as_completed
 
     def one(t: Path) -> tuple[Path, str, str, int]:
         c = cmd_base + [str(t.relative_to(m.workspace))]
@@ -1237,8 +1248,20 @@ def run_coverage(m: Module, timeout: int = 120,
         return t, r.stdout + r.stderr, "", r.returncode
 
     jobs = max(1, min(8, (os.cpu_count() or 2)))
+    # **进度走 stderr**（2026-12-29）：大仓库上这一层是几十上百个测试文件，
+    # 原来整个过程一个字都不印（lumen 实测 240 秒超时、零输出）。
+    # 印的是「跑完几个 / 总共几个」而不是每个文件名 —— 并发的顺序不定，
+    # 逐文件印会把日志搅成一团。
+    results: list[tuple[Path, str, str, int]] = []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(one, tests))
+        futs = {pool.submit(one, t): i for i, t in enumerate(tests)}
+        done: dict[int, tuple[Path, str, str, int]] = {}
+        total = len(futs)
+        for n, fut in enumerate(_as_completed(futs), 1):
+            done[futs[fut]] = fut.result()
+            if total > 1:
+                print(f"  测试车道 {n}/{total}", file=sys.stderr, flush=True)
+        results = [done[i] for i in range(total)]
     per_run: list[dict[str, dict]] = []
     failed: list[str] = []
     setup_errors: list[str] = []
@@ -3949,6 +3972,12 @@ def run_python_coverage(m: Module, root: Path, timeout: int = 600
         # 我们要的是**模块的**覆盖率，不是全仓门槛 ⇒ 这次不适用它。
         cmd.append("--cov-fail-under=0")
     env = child_env()
+    # **进度走 stderr**：pytest 整包一次跑完，大仓库上要几分钟、一个字都不印
+    # （lumen 实测 240 秒超时）。无缓存（capture_output）⇒ 只能报"开始跑"。
+    n_files = len(mod_tests) or len(tests) or 1
+    if n_files > 1:      # 1 个文件时那行字是噪声，不印
+        print(f"  覆盖率闸门 pytest（{n_files} 个测试文件）…",
+              file=sys.stderr, flush=True)
     try:
         r = subprocess.run(cmd, cwd=root, capture_output=True, text=True,
                            encoding="utf-8", timeout=timeout, env=env)

@@ -120,7 +120,10 @@ decision stays with whoever owns it. The name avoids *verify*, *certify* and
 **Built for daily use**
 
 - **Two slash commands** — `/attest-check` and `/attest-readiness`. [Quick start](#slash-commands).
-- **One second for the default run.** The expensive switches cost about one second more, not a coffee break.
+- **Fast on the default run** — about 1s on the golden fixture, 3-7s on attest's own
+  52 suites. What dominates is your test lane, not attest: its own share is the
+  0.1s plan check. The expensive switches (`--repeat`, `--mutation-check`) add
+  seconds, not a coffee break.
 - **Zero third-party dependencies** — Python 3.11+ and nothing else. It drives your toolchain instead of installing one.
 - **No telemetry, no account, no service.** It runs on your machine.
 

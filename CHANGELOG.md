@@ -53,6 +53,16 @@ $ python3 skills/attest/scripts/readiness.py skills/attest/scripts --repo .
 - 回归：`test_static_signal_false_positives.py`（四条误报各一个最小复现 +
   「真写库/真 milvus/真第三方/真阻塞仍然 FAIL」的反向用例）。
 
+### 新增（性能与可达性）
+
+- **进度打到 stderr**：三条车道各印进度 —— 仓库自己的覆盖率闸门
+  `[i/N] <name> …`、真后端车道 `[i/N] <name> …`、逐文件测试车道
+  `测试车道 n/N`、Python 整包 `覆盖率闸门 pytest（N 个测试文件）…`。
+  之前整条流水线**一个字都不印**（lumen 的 agent-memory 实测：240 秒
+  超时、零输出、不知道卡在哪）。只印 stderr —— stdout 留给报告正文与
+  `--json`，有回归锁住（进度行不得出现在 stdout）。
+- 单文件/单闸门时不印（那是噪声）。
+
 ### 修
 
 - README（英文）首屏重复了两遍的引言段删掉一份。
@@ -63,6 +73,11 @@ $ python3 skills/attest/scripts/readiness.py skills/attest/scripts --repo .
   `2.0.0` → `2.0.3`（与 tag 对齐）。
 - `docs/criteria.md` 里已不存在的 `req_plan.py baseline` / `req_plan.py scaffold`
   两处引用删掉（v2.0 已删生成器）。
+- **耗时说法改成实测值**：README 两份的「默认档 1 秒」改成
+  「黄金 fixture 上约 1 秒，attest 自己的 52 套回归上 3–7 秒」，并说明
+  **大头是它驱动的用户测试车道**，不是 attest 本身；`references/quick-start.md`
+  里与 README 冲突的「约 3 分钟」换成同一口径（原来一个说 1 秒、一个说
+  3 分钟，两页自相矛盾）。
 
 
 ## [2.0.3] - 2026-12-22

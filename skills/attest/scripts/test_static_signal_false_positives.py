@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -182,6 +183,41 @@ def test_static_signal_fail_does_not_block() -> None:
     expect("1 项阻塞" in r2.stdout, "结论里算阻塞项")
 
 
+def test_progress_goes_to_stderr_only() -> None:
+    """进度必须在 stderr —— `--json` 的 stdout 只有 JSON 一份。"""
+    print("\n进度输出：只进 stderr，不弄坏 --json")
+    root = Path(tempfile.mkdtemp())
+    _healthy_py_repo(root, (
+        'import sys, os\n'
+        'sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))\n'
+        'from pkg.a import add\n'
+        'def test_add():\n'
+        '    assert add(1, 2) == 3\n'
+    ))
+    # 多来几个**属于这个模块**的测试文件 ⇒ 进度才有输出
+    # （只建文件不够：仓库级测试目录里的文件要提到模块名才算它的测试）
+    for i in range(2, 4):
+        _write(root / "tests" / f"test_extra{i}.py",
+               'import sys, os\n'
+               'sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))\n'
+               'from pkg.a import add\n'
+               f'def test_x{i}():\n    assert add({i}, 1) == {i + 1}\n')
+    r = _run("src/pkg", "--repo", str(root), "--json")
+    data = json.loads(r.stdout)          # stdout 必须是纯 JSON
+    expect(bool(data.get("checks")), "stdout 仍然能被 json.loads 解析")
+    # 进度行的具体形态（判据正文里本身就有「测试车道跑至少两次」这句，
+    # 所以不能只查字面词，要查带括号说明或计数的那种行）：
+    #   TS 逐文件车道  → `  测试车道 1/3`
+    #   Python 整包    → `  覆盖率闸门 pytest（3 个测试文件）…`
+    #   仓库自己的闸门 → `  [1/8] <name> …`
+    prog = re.compile(r"^\s+(?:覆盖率闸门 pytest（|测试车道 \d+/\d+|\[\d+/\d+\] )",
+                      re.M)
+    expect(bool(prog.search(r.stderr)),
+           f"进度印在 stderr（stderr 片段：{r.stderr.strip().splitlines()[-2:]}）")
+    expect(not prog.search(r.stdout),
+           "stdout 里没有进度行（只留 JSON）")
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -191,6 +227,7 @@ def main() -> int:
     test_comment_mention_is_not_a_derived_store()
     test_local_module_is_not_a_third_party_dependency()
     test_static_signal_fail_does_not_block()
+    test_progress_goes_to_stderr_only()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} 项失败：")

@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/license-MIT-0B0E13?style=flat-square&labelColor=0B0E13" alt="MIT" />
   <img src="https://img.shields.io/badge/python-3.11%2B-326CE5?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/dependencies-none-326CE5?style=flat-square" alt="Zero third-party dependencies" />
-  <img src="https://img.shields.io/badge/tests-51%2F51-4ACF7B?style=flat-square" alt="51 / 51 regression suites" />
+  <img src="https://img.shields.io/badge/tests-52%2F52-4ACF7B?style=flat-square" alt="52 / 52 regression suites" />
   <img src="https://github.com/mcgrapeng/attest/actions/workflows/ci.yml/badge.svg" alt="CI" />
   <img src="https://img.shields.io/github/v/tag/mcgrapeng/attest?label=tag&color=0F766E" alt="Latest tag" />
 </p>
@@ -24,11 +24,7 @@
 
 ---
 
-<sub>25 criteria · 4 kinds of evidence · 9 slash commands · 8 things it refuses to judge</sub>
-
-A coverage badge tells you **the code ran**.
-A green CI tells you **the suite passed**.
-Neither tells you **whether anyone would have noticed the bug**.
+<sub>25 criteria · 4 kinds of evidence · 2 slash commands · 8 things it refuses to judge</sub>
 
 A coverage badge tells you **the code ran**.
 A green CI tells you **the suite passed**.
@@ -444,7 +440,7 @@ than buried in a document:
 contract may still change: but they will change with a changelog entry, not
 silently. MIT licensed.
 
-Every number in this repository comes from a command you can re-run: **51 / 51** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
+Every number in this repository comes from a command you can re-run: **52 / 52** regression suites, **13 / 13** golden fixtures, **9 / 9** behaviour evals, **0** security findings outside a rule-level allowlist.
 
 ### v2.0: the tool shrank, the spec grew
 

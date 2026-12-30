@@ -4,7 +4,7 @@ description: "Use when writing a test plan, checking cross-store drift, or answe
 license: MIT
 metadata:
   author: mcgrapeng <mcgrapengzhang@gmail.com>
-  version: "2.0.0"
+  version: "2.0.3"
   tags: [testing, test-plan, delivery, coverage, cross-store]
 ---
 

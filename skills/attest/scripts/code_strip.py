@@ -36,6 +36,13 @@ def strip_py_code(src: str) -> str:
 
     tokenize 给的是 (行, 列)，不是绝对偏移 ⇒ 得自己换算，
     否则第 2 行往后的字符串会盖错位置（第一版就踩了这个）。
+
+    **f-string 的文本段**（Python 3.12+ 的 `FSTRING_MIDDLE`）也要抹掉 ——
+    3.12 起 tokenize 把 f-string 拆成 FSTRING_START / FSTRING_MIDDLE /
+    FSTRING_END，而 `FSTRING_MIDDLE` 里的内容不进 `STRING` ⇒ 原来整条 f-string
+    的字面量部分原样留着。实测：`f"{n} 个用例连不上 Milvus/PG"` 里的
+    `Milvus` 让 `detect_stores` 把 readiness.py 判成「有派生存储」。
+    3.11 没有这几个 token（整条 f-string 是 STRING），用 getattr 兼容。
     """
     import io
     import tokenize
@@ -47,8 +54,13 @@ def strip_py_code(src: str) -> str:
     for ln in src.splitlines(keepends=True):
         starts.append(starts[-1] + len(ln))
     out = list(src)
+    blank_types = {tokenize.STRING, tokenize.COMMENT}
+    for name in ("FSTRING_MIDDLE",):
+        tok_type = getattr(tokenize, name, None)
+        if tok_type is not None:
+            blank_types.add(tok_type)
     for tok in toks:
-        if tok.type not in (tokenize.STRING, tokenize.COMMENT):
+        if tok.type not in blank_types:
             continue
         s = starts[tok.start[0] - 1] + tok.start[1]
         e = starts[tok.end[0] - 1] + tok.end[1]

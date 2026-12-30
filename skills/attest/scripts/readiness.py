@@ -47,7 +47,7 @@ from req_plan import (  # noqa: E402
     test_case_names,
 )
 from decision_points import HIGH_RISK_KINDS, dp_key, normalize_dp_id  # noqa: E402
-from code_strip import strip_js_code  # noqa: E402
+from code_strip import strip_js_code, strip_py_code  # noqa: E402
 import discriminate  # noqa: E402
 from error_blocks import extract_error_blocks  # noqa: E402
 import fault_inject  # noqa: E402
@@ -151,6 +151,30 @@ class Check:
 # 需求本身对不对、产品行为、性能、安全、可用性、运维就绪都不在射程里。
 # 列出来是让读报告的人知道边界在哪，而不是以为"全绿了就能交付"。
 NOT_JUDGED = NOT_JUDGED_ITEMS
+
+#: `--json` 输出的契约版本。
+#:
+#: 只增不改语义：**破坏性变更**（删字段 / 改一个字段的含义）才 +1，
+#: 新增字段不动它。CI 按它判断读到的这份 JSON 是不是自己写的那套字段。
+PAYLOAD_SCHEMA_VERSION = 1
+
+#: 规范（references/criteria-spec.md）里写「**阻塞：否**」的判据。
+#:
+#: 这些判据 fail 时**不进阻塞项**、不独自决定退出码 —— 它们仍然是报告里
+#: 要处理的信号，落在「待人工确认」那一档。
+#:
+#: 为什么这张表要有：规范 §1 每条都写了「阻塞」，而代码原来把**所有**
+#: fail 一律算阻塞 ⇒ 静态信号不但能支撑否决，还能独自让退出码非 0。
+#: 2026-12-29 实测：attest 自己身上 3 项阻塞（hygiene / uncovered-exports /
+#: data-flow）全来自静态信号，与规范「阻塞：否」直接冲突。
+#:
+#: `coverage` **不在**表里：它的 fail 只在仓库自己的闸门 / 显式阈值下出现
+#: （没有闸门时判 skipped 不判 fail），那种 fail 就是真阻塞。
+NON_BLOCKING_KEYS = frozenset({
+    "failure-diagnostics", "vector-schema", "invariant-coverage", "hygiene",
+    "uncovered-exports", "extensibility", "no-wheels", "open-source", "oracle",
+    "error_paths_unexercised", "error_handling_unobservable", "fault_asserted",
+})
 
 
 @dataclass
@@ -313,14 +337,44 @@ _PY_FROM_RE = re.compile(r"^\s*from\s+([A-Za-z_][\w.]*)\s+import\b", re.M)
 _PY_STDLIB = set(getattr(sys, "stdlib_module_names", ()))
 
 
-def _import_specs(text: str, suffix: str) -> set[str]:
+#: Node 内置模块（`node --test` 的 `fs`/`path`/`http` 这些）——
+#: **不是第三方依赖**。原来只排除 `node:` 前缀，裸名 `fs`/`path` 全进了
+#: 依赖清单 ⇒ attest 自己报「24 个第三方依赖」，每个名字都是
+#: `fs`、`path`、`http` 这种内置模块（2026-12-29 修的误报）。
+_NODE_BUILTINS = frozenset({
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
+    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
+    "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring",
+    "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls",
+    "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads",
+    "zlib",
+})
+
+
+def _import_specs(text: str, suffix: str,
+                  local_py: set[str] | None = None) -> set[str]:
     """文件里引用的第三方依赖。
 
     JS/TS：`from 'x'`、`require('x')`、`import 'x'` 三种写法都算。
     Python：`import x` 与 `from x import y`（取顶层包名，排除标准库）。
+
+    `local_py` 是**同目录/同包下的本地模块名**（`readiness` / `compare` /
+    `req_plan` …）—— 它们不是第三方依赖。原来只排除标准库，于是 Python
+    仓库里自家模块全被算成依赖 ⇒ `open-source` 判据假绿（attest 自己报
+    「24 个第三方依赖」，命中的每个名字都是本地 .py）。调用方在
+    `discover_module` 里用 `p.stem` 收集后传进来；不传时退回只看
+    标准库（保持 `_import_specs` 作为纯函数的既有调用方式）。
     """
     out: set[str] = set()
     if suffix in (".py", ".pyi"):
+        # 先抹掉字符串与注释再匹配 —— Python 文件里嵌着**其他语言**的源码是
+        # 常态（attest 自己的 decision_points.py 就是：`_TS_SCRIPT = r"""…"""`）。
+        # 那些字符串里的 `import fs from "node:fs"` 会被
+        # `_PY_IMPORT_RE` 当成本文件在 import `fs`（实测：依赖清单里出现
+        # `fs` / `path` 两个 Node 内置名）。Python 的模块名不是字符串字面量，
+        # 所以先 strip 不会丢 import。
+        text = strip_py_code(text)
         specs = set()
         for mm in _PY_IMPORT_RE.finditer(text):
             specs.add(mm.group(1))
@@ -332,6 +386,8 @@ def _import_specs(text: str, suffix: str) -> set[str]:
             root = spec.split(".")[0]
             if not root or root in _PY_STDLIB:
                 continue
+            if local_py and root in local_py:
+                continue                      # 自家模块，不是第三方依赖
             out.add(root)
         return out
     for rx in _JS_IMPORT_RES:
@@ -340,6 +396,8 @@ def _import_specs(text: str, suffix: str) -> set[str]:
             # 内部路径别名（@/…）与相对路径不是第三方库
             if spec.startswith(".") or spec.startswith("node:"):
                 continue
+            if spec in _NODE_BUILTINS:
+                continue                      # Node 内置模块，不是第三方依赖
             # 路径别名（@config/env.ts、@lib/x.ts）不是包名
             if re.search(r"\.(ts|tsx|js|jsx|mjs|cjs|json)$", spec):
                 continue
@@ -432,6 +490,9 @@ def discover_module(root: Path, modpath: str,
     m.lang = "py" if py > js else ("ts" if js else "other")
     tables: set[str] = set()
     deps: set[str] = set()
+    # 本地 Python 模块名（同目录 / 同包的 `x.py`）—— 不算第三方依赖
+    local_py = {q.stem for q in m.sources + m.tests + m.itests + m.support
+                if q.suffix in (".py", ".pyi")}
     for p in m.sources:
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -443,7 +504,7 @@ def discover_module(root: Path, modpath: str,
             tables.add(mm.group(1))
         for mm in re.finditer(r"\bTable\(\s*['\"](\w+)['\"]", text):
             tables.add(mm.group(1))
-        for spec in _import_specs(text, p.suffix):
+        for spec in _import_specs(text, p.suffix, local_py):
             deps.add(spec)
     m.tables = sorted(tables)
     m.deps = sorted(deps)
@@ -2950,7 +3011,16 @@ _URL_RE = re.compile(r"https?://\S+")
 
 
 def detect_stores(m: Module) -> tuple[list[str], list[str]]:
-    """返回 (派生存储的线索, 旁路存储的线索)。"""
+    """返回 (派生存储的线索, 旁路存储的线索)。
+
+    **只看代码，不看注释与字符串** —— 注释里提一句 milvus 不是存储证据
+    （2026-12-29 修的误报）：一个只有 `def add` 加一句
+    `# 我们用 milvus 和 createCollection 做向量存储` 注释的模块，原来被判
+    「模块有派生存储却没有对账机制」⇒ 阻塞项。attest 自己命中是因为
+    readiness.py 的注释里有 `Milvus`、req_plan.py 的向量正则里有
+    `createCollection`。
+    URL 也先剔掉（链接路径里的 blob/store 之类不是代码证据）。
+    """
     derived: list[str] = []
     side: list[str] = []
     for p in m.sources:
@@ -2959,10 +3029,12 @@ def detect_stores(m: Module) -> tuple[list[str], list[str]]:
         except OSError:
             continue
         text = _URL_RE.sub(" ", text)
-        head = "\n".join(text.splitlines()[:60])
-        if _DERIVED_STORE_RE.search(text) or _DERIVED_STORE_RE.search(p.name):
+        code = (strip_py_code(text) if p.suffix in (".py", ".pyi")
+                else strip_js_code(text))
+        head = "\n".join(code.splitlines()[:60])
+        if _DERIVED_STORE_RE.search(code) or _DERIVED_STORE_RE.search(p.name):
             derived.append(p.name)
-        elif _SIDE_STORE_RE.search(text) or _SIDE_STORE_RE.search(head):
+        elif _SIDE_STORE_RE.search(code) or _SIDE_STORE_RE.search(head):
             side.append(p.name)
     return sorted(set(derived)), sorted(set(side))
 
@@ -3228,13 +3300,90 @@ def check_data_accuracy(m: Module, root: Path) -> Check:
 # 测试往**库**里写数据的痕迹。
 # 注意：光有 `.insert(` 会把内存适配器（adapter.insert / store.insert）也
 # 算进来 —— 那是进程内结构，不是残留源 ⇒ 排除掉。
-_DB_WRITE_RE = re.compile(
-    r"tx\.insert\(|"
-    r"\b(?!adapter|store|map|cache|array|list|dict|set|queue|vec)[A-Za-z_]\w*"
+#
+# **`sys.path.insert(` / `list.insert(` 也不是写库**（2026-12-29 修的误报）。
+# 原来的排除只看接收者名字是不是 adapter/store/… —— 于是 Python 测试里
+# 最常见的 `sys.path.insert(0, …)` 全部命中：attest 自己的 51 个测试文件
+# 有 45 个在用 ⇒ 报「46 处不清理的写库测试」⇒ 阻塞项、退出码 1。
+# 排除口径：**接收者是 `path` / `sys` 与常见进程内容器**。`path` 单列，
+# 因为 `sys.path.insert(` 的接收者解析出来就是 `path`。
+_DB_WRITE_NON_DB_RECEIVERS = (
+    "adapter", "store", "map", "cache", "array", "list", "dict", "set",
+    "queue", "vec",
+    "path", "paths", "sys", "os", "str", "buf", "buffer", "stack",
+    "tokens", "toks", "lines", "rows", "items", "result",
+)
+#: **代码形态**的写库调用（方法调用 / 驱动 API 名）—— 只在**去掉字符串
+#: 与注释的代码**里匹配：`"await tx.insert(widgets)"` 这种 fixture 字符串
+#: 不是写库（attest 自己的 test_readiness.py 拿它造假 tx 样本，被算成
+#: 3 处残留）。
+_DB_WRITE_CALL_RE = re.compile(
+    r"tx\.insert\("
+    r"|\b(?!" + "|".join(_DB_WRITE_NON_DB_RECEIVERS) + r")[A-Za-z_]\w*"
     r"\.insert\("
-    r"|INSERT\s+INTO|appendMemories\(|createMemory\(|updateMemory\(|"
-    r"purgeMemory\(|session\.add\(|\bdb\.add\(|\.save\(\)|"
-    r"bulk_save|insert_many|executemany", re.I)
+    r"|appendMemories\(|createMemory\(|updateMemory\("
+    r"|purgeMemory\(|session\.add\(|\bdb\.add\(|\.save\(\)"
+    r"|bulk_save|insert_many|executemany", re.I)
+#: **SQL 关键字**形态的写库 —— SQL 必须写在字符串里，所以这一条在**字符串
+#: 字面量**上匹配，且**整条字符串就是一个 SQL 语句**才算。
+#:
+#: 为什么不能直接在原始文本上搜关键字（2026-12-29 第一版踩到）：
+#:   · `TRUNCATE` 命中标识符 —— `test_parse_log_tolerates_truncated_line`、
+#:     `os.truncate` 全是假阳性；
+#:   · 测试里**把 SQL 当 fixture 数据**写出来是常态（attest 自己的回归
+#:     测试就是这么造假 tx 样本的）⇒ 「字符串里有 INSERT INTO」不等于
+#:     「这个测试在写库」。
+#: 判据换成：**整条字符串字面量以 SQL 写语句开头**（`INSERT INTO` /
+#: `DELETE FROM` / `TRUNCATE TABLE`），且不含转义换行（fixture 里嵌的多行
+#: 源码必然带 `\n` 转义）。
+_DB_WRITE_SQL_START_RE = re.compile(
+    r"^\s*(?:INSERT\s+INTO|DELETE\s+FROM|TRUNCATE\s+TABLE)\b", re.I)
+#: JS/TS 侧的字符串字面量（单引号 / 双引号 / 反引号，单行、无嵌套）
+_JS_STRING_RE = re.compile(r"'([^'\\\n]*)'|\"([^\"\\\n]*)\"|`([^`\\]*)`")
+
+
+def _sql_write_in_strings(raw: str, suffix: str) -> bool:
+    """字符串字面量里有没有一条**本身就是 SQL 写语句**的。"""
+    if suffix == ".py":
+        import io
+        import tokenize
+        try:
+            toks = list(tokenize.generate_tokens(io.StringIO(raw).readline))
+        except (tokenize.TokenError, IndentationError, ValueError):
+            return False
+        for tok in toks:
+            if tok.type != tokenize.STRING:
+                continue
+            inner = tok.string.strip()
+            for q in ('"""', "'''", '"', "'"):
+                if inner.startswith(q) and inner.endswith(q) and len(inner) > 2 * len(q):
+                    inner = inner[len(q):-len(q)]
+                    break
+            if "\\n" in inner or "\n" in inner:
+                continue          # 嵌着别处源码 / 多行 ⇒ 是 fixture，不是 SQL
+            if _DB_WRITE_SQL_START_RE.match(inner):
+                return True
+        return False
+    for mm in _JS_STRING_RE.finditer(raw):
+        inner = next(g for g in mm.groups() if g is not None)
+        if "\n" in inner:
+            continue
+        if _DB_WRITE_SQL_START_RE.match(inner):
+            return True
+    return False
+
+
+def _has_db_write(raw: str, suffix: str) -> bool:
+    """这个测试文件里有没有写库动作。
+
+    **两种形态分开匹配**（2026-12-29）：方法调用名只在代码里有意义 ⇒ 在
+    去掉字符串/注释的文本上找；SQL 关键字必须写在字符串里 ⇒ 在**整条字符串
+    字面量**上找（见 `_sql_write_in_strings` 的注释：直接在原文搜关键字会
+    命中 `truncated` 这种标识符与 fixture 数据）。
+    """
+    code = (strip_py_code(raw) if suffix == ".py" else strip_js_code(raw))
+    return bool(_DB_WRITE_CALL_RE.search(code)
+                or _sql_write_in_strings(raw, suffix))
 # 清理的痕迹（钩子 / 清库 / 删集合）
 _CLEANUP_RE = re.compile(
     r"\bafterEach\b|\bafterAll\b|\bafter\(|\bteardown|finalizer|"
@@ -3465,13 +3614,17 @@ def check_test_hygiene(m: Module) -> Check:
                 continue
             exempted.append((rel, reason))
             continue
-        if _DB_WRITE_RE.search(text):
-            hook = _AFTER_HOOK_RE.search(text)
+        # 方法调用在 strip 后的代码里找、SQL 关键字在**整条字符串字面量**里找
+        # ⇒ 见 `_has_db_write` / `_sql_write_in_strings` 的注释。
+        if _has_db_write(text, t.suffix):
+            code = (strip_py_code(text) if t.suffix == ".py"
+                    else strip_js_code(text))
+            hook = _AFTER_HOOK_RE.search(code)
             if not _CLEANUP_RE.search(text):
                 dirty.append(f"{rel}：有写库动作，没看到任何清理钩子 ⇒ 会留残留")
             elif hook is None:
                 dirty.append(f"{rel}：清理只在 before 钩子 ⇒ 跑完仍留最后一轮残留")
-            elif not _DESTRUCTIVE_RE.search(text[hook.end():]):
+            elif not _DESTRUCTIVE_RE.search(code[hook.end():]):
                 # 有收场钩子，但钩子里没有清场动作 ⇒ 一样留残留
                 dirty.append(f"{rel}：收场钩子里没有清场动作 ⇒ 跑完仍留残留")
     findings += sleeps[:8]
@@ -5870,6 +6023,16 @@ def run_readiness(args) -> int:
     # 交付客户"。那两者之间隔着一整层未言明的推理（需求是否被正确理解、性能、安全、
     # 运维就绪都不在判据内）。所以输出的是**证据清单**，决策留给有职责的人。
     fails = [c for c in checks if c.status == "fail"]
+    # **规范里写「阻塞：否」的判据，fail 也不计进阻塞项**（2026-12-29 对齐
+    # criteria-spec.md）。原来 `fails` 把所有 fail 一律算阻塞 ⇒ 静态信号
+    # 不但能支撑否决，还能独自让退出码非 0，与规范「阻塞：否」直接冲突：
+    # 实测 attest 自己身上 3 项阻塞（hygiene / uncovered-exports /
+    # data-flow）全来自静态信号。规范侧的分类才是权威（§1 每条的「阻塞」行）。
+    #
+    # `coverage` 不在这里：它的 fail 只在**仓库自己的闸门/显式阈值**下出现
+    # （没有闸门时判 skipped 不判 fail）⇒ 那种 fail 就是真阻塞。
+    advisory_fails = [c for c in fails if c.key in NON_BLOCKING_KEYS]
+    blocking_fails = [c for c in fails if c.key not in NON_BLOCKING_KEYS]
     warns = [c for c in checks if c.status == "warn"]
     no_signal = [c for c in checks if c.status in ("skipped", "untested")]
     # 「实测通过」只数 executed —— 静态信号永远不能算进实测通过里。
@@ -5887,6 +6050,12 @@ def run_readiness(args) -> int:
     # 为什么要一份：快照就是这份 JSON —— 做成两份就多一个必须同步的分支
     # （判据字段一改，快照格式就悄悄漂了）。
     payload = {
+        # **机器可读契约的版本号**（roadmap Phase 1 那条「a stable
+        # machine-readable contract, versioned, so a CI job can gate on it」
+        # 之前一直没做）。没有它，CI 无法判断"读到的这份 JSON 是不是我
+        # 写的那套字段"。`schema_version` 只在**破坏性变更**（删字段 /
+        # 改语义）时 +1；新增字段不动它。
+        "schema_version": PAYLOAD_SCHEMA_VERSION,
         "module": m.path,
         "tables": m.tables,
         "checks": [c.__dict__ for c in checks],
@@ -5899,8 +6068,11 @@ def run_readiness(args) -> int:
         # 与上次的对比（可选）—— 机器可读的变化清单
         "comparison": (cmp_result.to_dict() if cmp_result else None),
         "conclusion": {
-            "blocking": len(fails),
-            "needs_human": len(warns),
+            "blocking": len(blocking_fails),
+            # 规范写「阻塞：否」的 fail 落在「待人工确认」里 —— 它仍然是
+            # 一条要处理的信号，只是**不独自决定退出码**（规范的口径）。
+            "needs_human": len(warns) + len(advisory_fails),
+            "advisory_fails": len(advisory_fails),
             "no_signal": len(no_signal),
             "measured_pass": len(passed),
             "static_signals": len(static_signals),
@@ -5932,7 +6104,7 @@ def run_readiness(args) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         if snapshot_written:
             print(f"（快照已存：{snapshot_written}）", file=sys.stderr)
-        return 1 if (fails or key_untested) else 0
+        return 1 if (blocking_fails or key_untested) else 0
 
     print(f"\n交付就绪度分析 — {m.path}")
     print(f"仓库：{root}")
@@ -5974,12 +6146,15 @@ def run_readiness(args) -> int:
     # 它只是把「证据 → 能不能进交付流程」这段缺口显式化。
     print("── 交付前置条件 " + "─" * 30)
     pre_ok = True
-    if not fails and not key_untested:
+    if not blocking_fails and not key_untested:
         print("  ✓ 证据没有阻塞项，关键判据也测到了")
+        if advisory_fails:
+            print(f"  · 另有 {len(advisory_fails)} 条静态信号判据不达标"
+                  f"（规范写「阻塞：否」，需人工确认）")
     else:
         pre_ok = False
         extra = f"、{len(key_untested)} 条关键判据没测到" if key_untested else ""
-        print(f"  ✗ 证据还差：{len(fails)} 项阻塞{extra}")
+        print(f"  ✗ 证据还差：{len(blocking_fails)} 项阻塞{extra}")
     if dpe_plan is None:
         pre_ok = False
         print("  ✗ 没给计划文件 ⇒ 需求覆盖与确认无从谈起（--plan）")
@@ -6001,20 +6176,23 @@ def run_readiness(args) -> int:
                      if pre_ok else "前置条件不齐，还不能进交付流程"))
     print()
 
-    print(f"结论：{len(fails)} 项阻塞 · {len(warns)} 项待人工确认 · "
+    print(f"结论：{len(blocking_fails)} 项阻塞 · "
+          f"{len(warns) + len(advisory_fails)} 项待人工确认 · "
           f"{len(no_signal)} 项无信号"
           + (f" · {len(passed)} 项实测通过" if passed else "")
           + (f"（另有 {len(static_signals)} 条静态信号）"
              if static_signals else "")
           + f" · 故障点 {n_fault_points} · 故障未断言 {n_fault_unasserted}")
-    for c in fails:
+    for c in blocking_fails:
         print(f"  ✗ {c.title}：{c.detail}")
+    for c in advisory_fails:
+        print(f"  · {c.title}：{c.detail}（静态信号，规范：不阻塞）")
     for c in key_untested:
         print(f"  ○ {c.title}：{c.detail}")
     if only_static:
         print("  （没有一条实测判据通过 —— 静态信号不足以支撑任何肯定结论）")
     print("退出码 1 = 有阻塞项，或关键判据（测试是否绿）没测到")
-    return 1 if (fails or key_untested) else 0
+    return 1 if (blocking_fails or key_untested) else 0
 
 
 def _parse_csv_pairs(items: list[str]) -> list[tuple[str, str]]:

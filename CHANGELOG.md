@@ -5,6 +5,66 @@
 
 ## [Unreleased]
 
+**把 attest 跑在它自己身上 —— 抓出四条静态信号的误报，顺手把「阻塞」交还给规范。**
+
+### 为什么
+
+attest 的 CI 只在**最小 fixture**（一个文件加一个测试）上跑 `readiness.py`，
+从来没在**自己身上**跑过。2026-12-29 实测跑了一次：
+
+```
+$ python3 skills/attest/scripts/readiness.py skills/attest/scripts --repo .
+✗ 测试卫生（不留残留、不靠 sleep） — 0 处固定等待、46 处不清理的写库测试
+✗ 导出的逻辑都有测试 — 1 个导出被别处调用但没有测试；51 个导出全仓没有调用点
+✗ 数据流一致（跨存储对账） — 模块有派生存储却没有对账机制
+✓ 使用主流开源库 — 24 个第三方依赖          ← 每个名字都是本地 .py 或 fs/path
+结论：3 项阻塞 · …                              退出码 1
+```
+
+四条全是误报，且**没有一条**能被 fixture 抓到。
+
+### 修的四条误报
+
+| 误报 | 根因 | 修法 |
+|---|---|---|
+| `sys.path.insert(` 被当成写库（46 处） | `_DB_WRITE_RE` 的排除前缀只有 adapter/store/… ⇒ `path` 命中 | 排除 `path`/`sys`/常见进程内容器；**方法调用名只在 strips 后的代码里找** |
+| 注释里一句 milvus 算派生存储 | `detect_stores` 全文匹配，注释与字符串也算 | 先 `strip_py_code` / `strip_js_code` 再匹配（偏移量不变） |
+| 本地 `.py` 算第三方依赖（24 个） | Python 侧只排标准库；JS 侧只排 `node:` 前缀 | 排除同目录本地模块名 + Node 内置模块；Python 侧先 strip（`decision_points.py` 里嵌的 `_TS_SCRIPT` 字符串会漏出 `fs`/`path`） |
+| 静态信号 fail 算阻塞项（3 项） | 代码把所有 `fail` 一律算阻塞，与 `criteria-spec.md` 的「阻塞：否」冲突 | 新增 `NON_BLOCKING_KEYS`（规范里写「阻塞：否」的 12 条）；它们的 fail 落「待人工确认」，**不独自决定退出码** |
+
+**连带修的一处**：`strip_py_code` 不认 Python 3.12+ 的 `FSTRING_MIDDLE` ⇒
+`f"{n} 个用例连不上 Milvus/PG"` 里的 `Milvus` 漏出来，仍让 readiness.py 被判
+「有派生存储」。
+
+**写库识别的两次返工**（都记在这里）：
+1. 第一版把 `_DB_WRITE_RE` 整条改成只在 strip 后的文本上匹配 ⇒
+   `db.execute("INSERT INTO …")` 漏掉（SQL 必须写在字符串里）。改成分两条：
+   调用名走 strip 后的文本、SQL 关键字走字符串字面量。
+2. 第二版在原始文本上搜 `INSERT INTO` ⇒ 命中 `truncated` 这种**标识符**，
+   也命中测试里当 fixture 写出来的 SQL。改成：**整条字符串字面量以 SQL 写语句
+   开头**才算（且不含 `\n` 转义，那是嵌多行源码的 fixture）。
+
+### 新增
+
+- **`schema_version`**（`readiness.py --json` 顶层）：roadmap Phase 1 那条
+  「versioned machine-readable contract」之前一直没做。只在破坏性变更时 +1。
+- **CI 自检门**：`readiness.py skills/attest/scripts --repo .` 退出码必须 0。
+  这条门若早就有，上面四条误报一条也活不到今天。
+- 回归：`test_static_signal_false_positives.py`（四条误报各一个最小复现 +
+  「真写库/真 milvus/真第三方/真阻塞仍然 FAIL」的反向用例）。
+
+### 修
+
+- README（英文）首屏重复了两遍的引言段删掉一份。
+- README（英文）首屏 `9 slash commands` → `2`（实际只有 2 个）。
+- README 两份的回归套件数 51 → 52。
+- `PRODUCT.md` 的「pre-1.0 and has no stars」→ 实况（v2.0.3、5 stars）。
+- `.claude-plugin/marketplace.json` 版本 `0.1.1` → `2.0.3`；`SKILL.md` 版本
+  `2.0.0` → `2.0.3`（与 tag 对齐）。
+- `docs/criteria.md` 里已不存在的 `req_plan.py baseline` / `req_plan.py scaffold`
+  两处引用删掉（v2.0 已删生成器）。
+
+
 ## [2.0.3] - 2026-12-22
 
 **CI 的安全门其实一直没跑。修掉假绿，顺手堵上一个真的命令注入。**
